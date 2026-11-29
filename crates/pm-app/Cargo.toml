@@ -1,0 +1,22 @@
+[package]
+name = "pm-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "pagemaker"
+path = "src/main.rs"
+
+[dependencies]
+pm-model.workspace = true
+pm-text.workspace = true
+pm-layout.workspace = true
+pm-pdf.workspace = true
+eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts"] }
+rfd = "0.18.0"
+pm-render.workspace = true

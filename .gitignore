@@ -1,0 +1,6 @@
+/target
+/out
+*.pdf
+!docs/**/*.pdf
+node_modules/
+.DS_Store

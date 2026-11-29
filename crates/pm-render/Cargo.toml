@@ -1,0 +1,18 @@
+[package]
+name = "pm-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pm-text.workspace = true
+pm-layout.workspace = true
+tiny-skia = "0.12.0"
+
+[dev-dependencies]
+pm-model.workspace = true
+pm-pdf.workspace = true

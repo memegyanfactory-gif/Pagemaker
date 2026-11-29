@@ -1,0 +1,61 @@
+# Page-size presets (PAGE-01/PAGE-02). Source: docs/research.md Part 3.
+# Columns: group<TAB>name<TAB>width<TAB>height<TAB>unit(mm|in|px)
+# Width/height are given in the size's defining unit and native orientation.
+# Lines starting with # are comments.
+ISO A	4A0	1682	2378	mm
+ISO A	2A0	1189	1682	mm
+ISO A	A0	841	1189	mm
+ISO A	A1	594	841	mm
+ISO A	A2	420	594	mm
+ISO A	A3	297	420	mm
+ISO A	A4	210	297	mm
+ISO A	A5	148	210	mm
+ISO A	A6	105	148	mm
+ISO A	A7	74	105	mm
+ISO A	A8	52	74	mm
+ISO A	A9	37	52	mm
+ISO A	A10	26	37	mm
+ISO B	B0	1000	1414	mm
+ISO B	B1	707	1000	mm
+ISO B	B2	500	707	mm
+ISO B	B3	353	500	mm
+ISO B	B4	250	353	mm
+ISO B	B5	176	250	mm
+ISO B	B6	125	176	mm
+ISO B	B7	88	125	mm
+ISO B	B8	62	88	mm
+ISO B	B9	44	62	mm
+ISO B	B10	31	44	mm
+US	Letter	8.5	11	in
+US	Legal	8.5	14	in
+US	Tabloid	11	17	in
+US	Ledger	17	11	in
+US	Executive	7.25	10.5	in
+US	Statement	5.5	8.5	in
+Book (KDP)	5 × 8 in	5	8	in
+Book (KDP)	5.06 × 7.81 in	5.06	7.81	in
+Book (KDP)	5.25 × 8 in	5.25	8	in
+Book (KDP)	5.5 × 8.5 in	5.5	8.5	in
+Book (KDP)	6 × 9 in	6	9	in
+Book (KDP)	6.14 × 9.21 in	6.14	9.21	in
+Book (KDP)	6.69 × 9.61 in	6.69	9.61	in
+Book (KDP)	7 × 10 in	7	10	in
+Book (KDP)	7.44 × 9.69 in	7.44	9.69	in
+Book (KDP)	7.5 × 9.25 in	7.5	9.25	in
+Book (KDP)	8 × 10 in	8	10	in
+Book (KDP)	8.25 × 6 in	8.25	6	in
+Book (KDP)	8.25 × 8.25 in	8.25	8.25	in
+Book (KDP)	8.5 × 8.5 in	8.5	8.5	in
+Book (KDP)	8.5 × 11 in	8.5	11	in
+Square	4 × 4 in	4	4	in
+Square	5 × 5 in	5	5	in
+Square	6 × 6 in	6	6	in
+Square	8 × 8 in	8	8	in
+Square	8.5 × 8.5 in	8.5	8.5	in
+Square	12 × 12 in	12	12	in
+Square	148 × 148 mm	148	148	mm
+Square	210 × 210 mm	210	210	mm
+Small portrait	4 × 5 in	4	5	in
+Small portrait	4 × 6 in	4	6	in
+Small portrait	5 × 7 in	5	7	in
+Small portrait	8 × 10 in	8	10	in

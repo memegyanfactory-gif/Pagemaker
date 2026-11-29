@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+
+[workspace.dependencies]
+pm-model = { path = "crates/pm-model" }
+pm-text = { path = "crates/pm-text" }
+pm-layout = { path = "crates/pm-layout" }
+pm-pdf = { path = "crates/pm-pdf" }
+pm-render = { path = "crates/pm-render" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
