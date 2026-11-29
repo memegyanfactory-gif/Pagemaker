@@ -1,11 +1,11 @@
 //! Layout timing: `cargo run -p pm-layout --release --example bench`.
 use std::time::Instant;
 
-use pm_layout::{layout, FlowOptions, Fonts, LayoutCache};
+use pm_layout::{layout, FlowOptions, LayoutCache};
 use pm_model::doc::{Document, StyleSheet};
 use pm_model::page::{find_preset, PageSetup};
 use pm_model::units::Pt;
-use pm_text::font::{load_bundled_serif, FontBook};
+use pm_text::font::{load_bundled, FontBook};
 
 fn main() {
     let mut src = String::new();
@@ -21,9 +21,7 @@ fn main() {
         }
     }
     let mut book = FontBook::default();
-    let fonts = Fonts {
-        text: load_bundled_serif(&mut book).unwrap(),
-    };
+    let fonts = load_bundled(&mut book).unwrap();
     let mut doc = Document::from_simple_markdown(
         PageSetup::for_preset(&find_preset("6 × 9 in").unwrap()),
         StyleSheet::book(Pt(10.5)),

@@ -11,7 +11,7 @@ use pm_layout::{layout, FlowOptions, Fonts, LayoutCache, LayoutResult};
 use pm_model::doc::{Document, StyleSheet};
 use pm_model::page::{builtin_presets, Insets, Orientation, PageSetup, PageSize, Preset};
 use pm_model::units::{Pt, Unit};
-use pm_text::font::{load_bundled_serif, FontBook};
+use pm_text::font::{load_bundled, FontBook};
 
 use crate::canvas::{Canvas, Tool};
 use crate::theme::{self, Palette};
@@ -50,9 +50,7 @@ impl App {
         );
 
         let mut book = FontBook::default();
-        let fonts = Fonts {
-            text: load_bundled_serif(&mut book).expect("bundled fonts"),
-        };
+        let fonts = load_bundled(&mut book).expect("bundled fonts");
         let presets = builtin_presets();
         let preset = presets.iter().position(|p| p.name == "A5");
         let mut setup = PageSetup::for_preset(&presets[preset.unwrap_or(0)]);
@@ -172,6 +170,7 @@ impl App {
             &pm_pdf::PdfOptions {
                 title: self.title.clone(),
                 include_bleed: true,
+                ..Default::default()
             },
         );
         match std::fs::write(&path, bytes) {

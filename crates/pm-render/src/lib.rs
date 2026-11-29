@@ -5,8 +5,11 @@
 use std::collections::HashMap;
 
 use pm_layout::{GlyphRun, PageLayout};
+use pm_model::doc::{Asset, AssetId};
 use pm_text::font::{FontBook, FontId};
-use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Transform};
+use tiny_skia::{
+    Color, FillRule, FilterQuality, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
+};
 
 struct Outline(PathBuilder);
 
@@ -57,6 +60,55 @@ impl GlyphCache {
     }
 }
 
+/// Decoded images, downscaled for the screen (at most 2048 px on the long side).
+#[derive(Default)]
+pub struct ImageCache {
+    images: HashMap<AssetId, Option<Pixmap>>,
+}
+
+/// Longest side of a decoded screen image.
+const MAX_SCREEN_IMAGE: u32 = 2048;
+
+impl ImageCache {
+    pub fn get(&mut self, asset: &Asset) -> Option<&Pixmap> {
+        self.images
+            .entry(asset.id)
+            .or_insert_with(|| decode(&asset.bytes))
+            .as_ref()
+    }
+
+    /// Forget decoded images (after an asset is replaced).
+    pub fn clear(&mut self) {
+        self.images.clear();
+    }
+}
+
+/// Decode PNG/JPEG/GIF/WebP/TIFF/BMP bytes into a premultiplied pixmap.
+pub fn decode(bytes: &[u8]) -> Option<Pixmap> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let img = if img.width().max(img.height()) > MAX_SCREEN_IMAGE {
+        img.resize(
+            MAX_SCREEN_IMAGE,
+            MAX_SCREEN_IMAGE,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut data = rgba.into_raw();
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3] as u16;
+        if a < 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u16 * a + 127) / 255) as u8;
+            }
+        }
+    }
+    Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(w, h)?)
+}
+
 /// Text colour as RGBA.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Ink(pub [u8; 4]);
@@ -77,6 +129,27 @@ pub fn render_page(
     scale: f32,
     ink: Ink,
 ) -> Option<Pixmap> {
+    render_page_with(
+        page,
+        book,
+        cache,
+        &mut ImageCache::default(),
+        &[],
+        scale,
+        ink,
+    )
+}
+
+/// [`render_page`] with images: `assets` are the document's assets.
+pub fn render_page_with(
+    page: &PageLayout,
+    book: &FontBook,
+    cache: &mut GlyphCache,
+    images: &mut ImageCache,
+    assets: &[Asset],
+    scale: f32,
+    ink: Ink,
+) -> Option<Pixmap> {
     let w = (page.width as f32 * scale).round() as u32;
     let h = (page.height as f32 * scale).round() as u32;
     if w == 0 || h == 0 || (w as u64) * (h as u64) > 120_000_000 {
@@ -88,8 +161,65 @@ pub fn render_page(
     let [r, g, b, a] = ink.0;
     paint.set_color_rgba8(r, g, b, a);
     paint.anti_alias = true;
+    for r in &page.rects {
+        let mut p = Paint::default();
+        p.set_color_rgba8(r.color[0], r.color[1], r.color[2], 255);
+        p.anti_alias = true;
+        // Hairlines stay at least one device pixel tall so they never vanish.
+        let h = (r.rect.h as f32 * scale).max(1.0);
+        if let Some(rect) = Rect::from_xywh(
+            r.rect.x as f32 * scale,
+            r.rect.y as f32 * scale,
+            r.rect.w as f32 * scale,
+            h,
+        ) {
+            pixmap.fill_rect(rect, &p, Transform::identity(), None);
+        }
+    }
+    for im in &page.images {
+        let Some(img) = assets
+            .iter()
+            .find(|a| a.id == im.asset)
+            .and_then(|a| images.get(a))
+        else {
+            continue;
+        };
+        let sx = im.rect.w as f32 * scale / img.width() as f32;
+        let sy = im.rect.h as f32 * scale / img.height() as f32;
+        let t = Transform::from_row(
+            sx,
+            0.0,
+            0.0,
+            sy,
+            im.rect.x as f32 * scale,
+            im.rect.y as f32 * scale,
+        );
+        let quality = if sx < 1.0 {
+            FilterQuality::Bicubic
+        } else {
+            FilterQuality::Bilinear
+        };
+        pixmap.draw_pixmap(
+            0,
+            0,
+            img.as_ref(),
+            &PixmapPaint {
+                quality,
+                ..PixmapPaint::default()
+            },
+            t,
+            None,
+        );
+    }
+    let default_text = [0x1a, 0x1a, 0x1a];
     for run in page.runs.iter().chain(page.folio.iter()) {
-        draw_run(&mut pixmap, run, book, cache, scale, &paint);
+        if run.color == default_text {
+            draw_run(&mut pixmap, run, book, cache, scale, &paint);
+        } else {
+            let mut p = paint.clone();
+            p.set_color_rgba8(run.color[0], run.color[1], run.color[2], 255);
+            draw_run(&mut pixmap, run, book, cache, scale, &p);
+        }
     }
     Some(pixmap)
 }
@@ -127,18 +257,16 @@ fn draw_run(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_layout::{layout, FlowOptions, Fonts, LayoutCache};
+    use pm_layout::{layout, FlowOptions, LayoutCache};
     use pm_model::doc::{Document, StyleSheet};
     use pm_model::page::{find_preset, PageSetup};
     use pm_model::units::Pt;
-    use pm_text::font::load_bundled_serif;
+    use pm_text::font::load_bundled;
 
     #[test]
     fn renders_ink_inside_the_text_area() {
         let mut book = FontBook::default();
-        let fonts = Fonts {
-            text: load_bundled_serif(&mut book).unwrap(),
-        };
+        let fonts = load_bundled(&mut book).unwrap();
         let doc = Document::from_simple_markdown(
             PageSetup::for_preset(&find_preset("A6").unwrap()),
             StyleSheet::book(Pt(10.0)),

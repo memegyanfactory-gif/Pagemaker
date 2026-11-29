@@ -178,6 +178,7 @@ pub struct Step {
 pub struct History {
     undo: Vec<Step>,
     redo: Vec<(String, Command)>,
+    open_group: Option<String>,
 }
 
 impl History {
@@ -194,10 +195,47 @@ impl History {
             inverse,
         });
         self.redo.clear();
+        self.open_group = None;
         Ok(())
     }
 
+    /// Apply a command, merging it into the previous step when that step has the
+    /// same `group` key (dragging a slider, typing in a field): undo then returns
+    /// to the state before the first change of the group.
+    pub fn apply_grouped(
+        &mut self,
+        doc: &mut Document,
+        label: impl Into<String>,
+        group: &str,
+        cmd: Command,
+    ) -> Result<(), EditError> {
+        let inverse = cmd.apply(doc)?;
+        let same = self.open_group.as_deref() == Some(group) && !self.undo.is_empty();
+        if same {
+            // Keep the older inverse: it restores the state before the group.
+            let prev = self.undo.pop().expect("non-empty");
+            self.undo.push(Step {
+                label: prev.label,
+                inverse: Command::Batch(vec![inverse, prev.inverse]),
+            });
+        } else {
+            self.undo.push(Step {
+                label: label.into(),
+                inverse,
+            });
+        }
+        self.redo.clear();
+        self.open_group = Some(group.to_string());
+        Ok(())
+    }
+
+    /// End the current group so the next grouped edit starts a new step.
+    pub fn close_group(&mut self) {
+        self.open_group = None;
+    }
+
     pub fn undo(&mut self, doc: &mut Document) -> Option<String> {
+        self.open_group = None;
         let step = self.undo.pop()?;
         match step.inverse.apply(doc) {
             Ok(redo) => {
@@ -209,6 +247,7 @@ impl History {
     }
 
     pub fn redo(&mut self, doc: &mut Document) -> Option<String> {
+        self.open_group = None;
         let (label, cmd) = self.redo.pop()?;
         match cmd.apply(doc) {
             Ok(inverse) => {
@@ -295,6 +334,25 @@ mod tests {
         assert_eq!(d, orig.clone_with_next_id(&d));
         while h.redo(&mut d).is_some() {}
         assert_eq!(d.stories, after.stories);
+    }
+
+    #[test]
+    fn grouped_edits_undo_as_one_step() {
+        let (mut d, _, _, _) = doc();
+        let orig = d.setup.clone();
+        let mut h = History::default();
+        for cols in 2..6 {
+            let mut s = d.setup.clone();
+            s.columns = cols;
+            h.apply_grouped(&mut d, "Columns", "cols", Command::SetSetup(Box::new(s)))
+                .unwrap();
+        }
+        assert_eq!(d.setup.columns, 5);
+        assert_eq!(h.labels().count(), 1);
+        h.undo(&mut d);
+        assert_eq!(d.setup, orig);
+        h.redo(&mut d);
+        assert_eq!(d.setup.columns, 5);
     }
 
     #[test]

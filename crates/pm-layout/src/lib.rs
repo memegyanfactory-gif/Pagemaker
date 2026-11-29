@@ -1,26 +1,37 @@
-//! Frame-and-thread layout (F-05, LAY-03 … LAY-05, LAY-10, LAY-11).
+//! Frame-and-thread layout (F-05, LAY-01 … LAY-12).
 //!
 //! The semantic story is poured through text frames generated from the master
 //! (one frame per column per page), adding pages until the story ends — the
 //! PageMaker "autoflow". The result is a display list per page that both the
 //! screen renderer and the PDF writer consume (decision E3).
 //!
-//! Composed paragraphs are cached by (block content, style, width), so changing
-//! the page size only re-composes paragraphs whose column width changed, and
-//! re-paginating is cheap.
+//! Every block is first *planned* into a list of units (lines, table rows, a
+//! figure with its caption) with the places where it may break; placement then
+//! pours units into columns, honouring space before/after, keep-with-next,
+//! widows and orphans, keep-together, page breaks, footnotes at the foot of the
+//! column (LAY-07) and repeated table header rows (LAY-09).
+//!
+//! Composed paragraphs are cached by (content, style, width), so changing the
+//! page size only re-composes paragraphs whose measure changed (LAY-10, LAY-11).
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use pm_model::doc::{Align as DocAlign, Block, Document, ParagraphStyle, Role};
+use pm_model::doc::{
+    Align as DocAlign, AssetId, Block, BlockId, CharStyle, Document, Family as DocFamily, NoteId,
+    NoteKind, ParagraphStyle, Role, Run,
+};
 use pm_model::page::PageSetup;
 use pm_model::units::Pt;
-use pm_text::font::{Family, FontBook, FontId, Shaped};
-use pm_text::paragraph::{compose, Align, Line, ParagraphSpec, TextRun};
+use pm_text::font::{Family, FontBook, Shaped};
+use pm_text::paragraph::{compose, Align, Line, ParagraphSpec, TextRun, STRIKE, UNDERLINE};
+
+pub use pm_text::font::Faces as Fonts;
+pub use pm_text::font::FontId;
 
 /// Axis-aligned rectangle in points; origin at the page's top-left trim corner, y down.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Rect {
     pub x: f64,
     pub y: f64,
@@ -32,6 +43,33 @@ impl Rect {
     pub fn bottom(&self) -> f64 {
         self.y + self.h
     }
+
+    pub fn right(&self) -> f64 {
+        self.x + self.w
+    }
+
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= self.x && x <= self.right() && y >= self.y && y <= self.bottom()
+    }
+
+    fn offset(self, dx: f64, dy: f64) -> Rect {
+        Rect {
+            x: self.x + dx,
+            y: self.y + dy,
+            ..self
+        }
+    }
+
+    fn union(self, o: Rect) -> Rect {
+        let x = self.x.min(o.x);
+        let y = self.y.min(o.y);
+        Rect {
+            x,
+            y,
+            w: self.right().max(o.right()) - x,
+            h: self.bottom().max(o.bottom()) - y,
+        }
+    }
 }
 
 /// A run of glyphs to draw. `y` is the baseline.
@@ -42,6 +80,45 @@ pub struct GlyphRun {
     pub font: FontId,
     pub size: f64,
     pub shaped: Arc<Shaped>,
+    pub color: [u8; 3],
+}
+
+/// A filled rectangle: rules, underlines, table borders, code backgrounds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FillRect {
+    pub rect: Rect,
+    pub color: [u8; 3],
+}
+
+/// An image placed on the page.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImageBox {
+    pub rect: Rect,
+    pub asset: AssetId,
+}
+
+/// A clickable link area (EXP-03).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkArea {
+    pub rect: Rect,
+    pub uri: String,
+}
+
+/// Where a block landed on a page (hit testing, selection, AI facts).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlockArea {
+    pub block: BlockId,
+    pub rect: Rect,
+}
+
+/// A heading, for PDF bookmarks (EXP-03) and navigation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutlineEntry {
+    pub level: u8,
+    pub title: String,
+    pub page: usize,
+    pub y: f64,
+    pub block: BlockId,
 }
 
 /// A text frame produced by the flow, threaded in story order.
@@ -50,8 +127,8 @@ pub struct TextFrame {
     pub rect: Rect,
     /// Position of this frame in its story's thread (0 = first).
     pub thread_index: usize,
-    /// True if this is the last frame and text did not fit (cannot happen with
-    /// autoflow unless the page limit is hit).
+    /// True if this is the last frame and text did not fit (only when the page
+    /// limit is hit).
     pub overset: bool,
     pub is_last: bool,
 }
@@ -65,7 +142,11 @@ pub struct PageLayout {
     pub bleed: [f64; 4],
     pub frames: Vec<TextFrame>,
     pub runs: Vec<GlyphRun>,
-    /// Folio (page number) runs, drawn from the master.
+    pub rects: Vec<FillRect>,
+    pub images: Vec<ImageBox>,
+    pub links: Vec<LinkArea>,
+    pub blocks: Vec<BlockArea>,
+    /// Master-page items: folio first, then the running head (STY-04).
     pub folio: Vec<GlyphRun>,
 }
 
@@ -74,18 +155,39 @@ pub struct LayoutResult {
     pub pages: Vec<PageLayout>,
     /// Lines that did not fit (only when `max_pages` is reached).
     pub overset_lines: usize,
+    pub outline: Vec<OutlineEntry>,
+    /// Paragraph lines left alone at the top or bottom of a column (should be 0).
+    pub widows_orphans: usize,
 }
 
-/// Fonts available to layout.
-#[derive(Debug, Clone, Copy)]
-pub struct Fonts {
-    pub text: Family,
+impl LayoutResult {
+    /// The block under a point on a page, if any.
+    pub fn block_at(&self, page: usize, x: f64, y: f64) -> Option<BlockId> {
+        self.pages
+            .get(page)?
+            .blocks
+            .iter()
+            .find(|b| b.rect.contains(x, y))
+            .map(|b| b.block)
+    }
+
+    /// First page and area of a block.
+    pub fn find_block(&self, id: BlockId) -> Option<(usize, Rect)> {
+        self.pages.iter().find_map(|p| {
+            p.blocks
+                .iter()
+                .find(|b| b.block == id)
+                .map(|b| (p.index, b.rect))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FlowOptions {
     pub max_pages: usize,
     pub folios: bool,
+    /// Book title on left pages, current chapter on right pages (STY-04).
+    pub running_heads: bool,
 }
 
 impl Default for FlowOptions {
@@ -93,6 +195,7 @@ impl Default for FlowOptions {
         FlowOptions {
             max_pages: 5000,
             folios: true,
+            running_heads: true,
         }
     }
 }
@@ -123,65 +226,747 @@ fn align_of(a: DocAlign) -> Align {
     }
 }
 
-/// `follows_paragraph`: the previous block was body text. Following typographic
-/// convention, the first paragraph after a heading, list or quote is not indented.
-fn spec_for(
-    block: &Block,
-    style: &ParagraphStyle,
-    fonts: &Fonts,
-    ordinal: Option<usize>,
-    follows_paragraph: bool,
-) -> ParagraphSpec {
-    let runs = block
-        .runs
-        .iter()
-        .map(|r| TextRun {
-            text: r.text.clone(),
-            font: fonts.text.pick(
-                r.emphasis.italic || style.italic,
-                r.emphasis.bold || style.bold,
-            ),
-        })
-        .collect();
-    let first_line_indent = if block.role == Role::Paragraph && !follows_paragraph {
-        0.0
-    } else {
-        style.first_line_indent.0
-    };
-    let marker = match block.role {
-        Role::ListItem { ordered: false, .. } => Some("•".to_string()),
-        Role::ListItem { ordered: true, .. } => ordinal.map(|n| format!("{n}.")),
-        _ => None,
-    }
-    .map(|text| TextRun {
-        text,
-        font: fonts.text.regular,
-    });
-    ParagraphSpec {
-        runs,
-        size: style.font_size.0,
-        align: align_of(style.align),
-        first_line_indent,
-        left_indent: style.left_indent.0,
-        hyphenate: style.hyphenate,
-        marker,
+fn family_of(fonts: &Fonts, f: DocFamily) -> Family {
+    match f {
+        DocFamily::Serif => fonts.serif,
+        DocFamily::Sans => fonts.sans,
+        DocFamily::Mono => fonts.mono,
     }
 }
 
-fn cache_key(spec: &ParagraphSpec, width: f64) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for r in &spec.runs {
-        r.text.hash(&mut h);
-        r.font.hash(&mut h);
+/// Tag bit marking a link index (otherwise a tag is a note index + 1).
+const LINK_TAG: u32 = 1 << 31;
+
+const RULE_DARK: [u8; 3] = [0x33, 0x33, 0x33];
+const RULE_LIGHT: [u8; 3] = [0xd4, 0xd4, 0xd4];
+const CODE_BG: [u8; 3] = [0xf3, 0xf3, 0xf1];
+const PLACEHOLDER: [u8; 3] = [0xe6, 0xe6, 0xe6];
+const FURNITURE: [u8; 3] = [0x70, 0x70, 0x70];
+
+fn ordinal_marker(n: u32, level: u8) -> String {
+    match (level.max(1) - 1) % 3 {
+        0 => format!("{n}."),
+        1 => {
+            let mut s = String::new();
+            let mut k = n.max(1);
+            while k > 0 {
+                k -= 1;
+                s.insert(0, (b'a' + (k % 26) as u8) as char);
+                k /= 26;
+            }
+            format!("{s}.")
+        }
+        _ => format!("{}.", roman(n)),
     }
-    spec.size.to_bits().hash(&mut h);
-    (spec.align as u8).hash(&mut h);
-    spec.first_line_indent.to_bits().hash(&mut h);
-    spec.left_indent.to_bits().hash(&mut h);
-    spec.hyphenate.hash(&mut h);
-    spec.marker.as_ref().map(|m| (&m.text, m.font)).hash(&mut h);
-    width.to_bits().hash(&mut h);
-    h.finish()
+}
+
+fn roman(mut n: u32) -> String {
+    const T: [(u32, &str); 13] = [
+        (1000, "m"),
+        (900, "cm"),
+        (500, "d"),
+        (400, "cd"),
+        (100, "c"),
+        (90, "xc"),
+        (50, "l"),
+        (40, "xl"),
+        (10, "x"),
+        (9, "ix"),
+        (5, "v"),
+        (4, "iv"),
+        (1, "i"),
+    ];
+    let mut s = String::new();
+    for (v, r) in T {
+        while n >= v {
+            s.push_str(r);
+            n -= v;
+        }
+    }
+    s
+}
+
+/// Everything planning needs that stays fixed for one layout pass.
+struct Ctx<'a> {
+    doc: &'a Document,
+    book: &'a FontBook,
+    fonts: &'a Fonts,
+    /// Note id → (tag index, display number).
+    note_tags: HashMap<NoteId, (u32, usize)>,
+    /// Tag index - 1 → note id.
+    tag_notes: Vec<NoteId>,
+    width: f64,
+    col_height: f64,
+}
+
+impl Ctx<'_> {
+    fn ascent(&self, family: Family, size: f64) -> f64 {
+        let f = self.book.get(family.regular);
+        size * f.ascender as f64 / f.units_per_em as f64
+    }
+
+    fn text_run(
+        &self,
+        run: &Run,
+        style: &ParagraphStyle,
+        family: Family,
+        links: &mut Vec<String>,
+    ) -> TextRun {
+        let cs: Option<&CharStyle> = run
+            .char_style
+            .as_deref()
+            .and_then(|n| self.doc.styles.char_style(n));
+        let e = run.emphasis;
+        let fam = if e.code {
+            self.fonts.mono
+        } else {
+            cs.and_then(|c| c.family)
+                .map(|f| family_of(self.fonts, f))
+                .unwrap_or(family)
+        };
+        let bold = cs.and_then(|c| c.bold).unwrap_or(e.bold || style.bold);
+        let italic = cs
+            .and_then(|c| c.italic)
+            .unwrap_or(e.italic || style.italic);
+        let small_caps = cs.and_then(|c| c.small_caps).unwrap_or(e.small_caps);
+        let mut t = TextRun::new(run.text.clone(), fam.pick(italic, bold));
+        t.color = cs.and_then(|c| c.color).unwrap_or(style.color);
+        t.scale = cs.and_then(|c| c.scale).map(f64::from).unwrap_or(1.0);
+        if small_caps {
+            t.text = t.text.to_uppercase();
+            t.scale *= 0.8;
+        }
+        if e.superscript {
+            t.scale *= 0.65;
+            t.rise = 0.35;
+        } else if e.subscript {
+            t.scale *= 0.65;
+            t.rise = -0.15;
+        }
+        if e.underline {
+            t.deco |= UNDERLINE;
+        }
+        if e.strike {
+            t.deco |= STRIKE;
+        }
+        if let Some(note) = run.note {
+            let (tag, number) = self.note_tags.get(&note).copied().unwrap_or((0, 0));
+            t.text = if number > 0 {
+                format!("{number}{}", run.text)
+            } else {
+                format!("*{}", run.text)
+            };
+            t.scale = 0.65;
+            t.rise = 0.35;
+            t.tag = tag;
+        } else if let Some(uri) = &run.link {
+            links.push(uri.clone());
+            t.tag = LINK_TAG | (links.len() as u32 - 1);
+        }
+        t
+    }
+
+    /// Compose (or fetch) a paragraph.
+    fn compose(&self, cache: &mut LayoutCache, spec: &ParagraphSpec, width: f64) -> Arc<Vec<Line>> {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for r in &spec.runs {
+            r.text.hash(&mut h);
+            r.font.hash(&mut h);
+            r.scale.to_bits().hash(&mut h);
+            r.rise.to_bits().hash(&mut h);
+            r.color.hash(&mut h);
+            r.deco.hash(&mut h);
+            r.tag.hash(&mut h);
+        }
+        spec.size.to_bits().hash(&mut h);
+        (spec.align as u8).hash(&mut h);
+        spec.first_line_indent.to_bits().hash(&mut h);
+        spec.left_indent.to_bits().hash(&mut h);
+        spec.hyphenate.hash(&mut h);
+        spec.marker.as_ref().map(|m| (&m.text, m.font)).hash(&mut h);
+        width.to_bits().hash(&mut h);
+        let key = h.finish();
+        if let Some(l) = cache.paragraphs.get(&key) {
+            cache.hits += 1;
+            return l.clone();
+        }
+        cache.misses += 1;
+        let lines = Arc::new(compose(self.book, spec, &|_| width));
+        cache.paragraphs.insert(key, lines.clone());
+        lines
+    }
+
+    /// Plan a text paragraph into line units.
+    #[allow(clippy::too_many_arguments)]
+    fn text_units(
+        &self,
+        cache: &mut LayoutCache,
+        runs: &[Run],
+        style: &ParagraphStyle,
+        first_line_indent: f64,
+        left_indent: f64,
+        marker: Option<String>,
+        width: f64,
+        dx: f64,
+        background: Option<[u8; 3]>,
+    ) -> Vec<Unit> {
+        let family = family_of(self.fonts, style.family);
+        let mut links = Vec::new();
+        let mut text_runs: Vec<TextRun> = runs
+            .iter()
+            .map(|r| self.text_run(r, style, family, &mut links))
+            .collect();
+        if text_runs.iter().all(|r| r.text.trim().is_empty()) {
+            // An empty paragraph still takes a line (blank line in the source).
+            text_runs = vec![TextRun::new(" ", family.regular)];
+        }
+        let spec = ParagraphSpec {
+            runs: text_runs,
+            size: style.font_size.0,
+            align: align_of(style.align),
+            first_line_indent,
+            left_indent,
+            hyphenate: style.hyphenate,
+            marker: marker.map(|m| {
+                let mut t = TextRun::new(m, family.pick(false, style.bold));
+                t.color = style.color;
+                t
+            }),
+        };
+        let measure = (width - style.right_indent.0).max(1.0);
+        let lines = self.compose(cache, &spec, measure);
+        let leading = style.leading.0;
+        let baseline = self.ascent(family, style.font_size.0);
+        let links = Arc::new(links);
+        (0..lines.len())
+            .map(|idx| {
+                let notes = lines[idx]
+                    .fragments
+                    .iter()
+                    .filter(|f| f.tag != 0 && f.tag & LINK_TAG == 0)
+                    .filter_map(|f| self.tag_notes.get(f.tag as usize - 1).copied())
+                    .collect();
+                let mut pieces = Vec::with_capacity(2);
+                if let Some(bg) = background {
+                    pieces.push(Piece::Fill(FillRect {
+                        rect: Rect {
+                            x: dx + left_indent - style.font_size.0 * 0.6,
+                            y: 0.0,
+                            w: width - left_indent + style.font_size.0 * 0.6,
+                            h: leading,
+                        },
+                        color: bg,
+                    }));
+                }
+                pieces.push(Piece::Line {
+                    lines: lines.clone(),
+                    idx,
+                    dx,
+                    baseline,
+                    links: links.clone(),
+                });
+                Unit {
+                    h: leading,
+                    slack: (leading - baseline).max(0.0),
+                    pieces,
+                    notes,
+                }
+            })
+            .collect()
+    }
+}
+
+/// Something drawn as part of a unit, relative to the unit's top-left corner.
+#[derive(Debug, Clone)]
+enum Piece {
+    Line {
+        lines: Arc<Vec<Line>>,
+        idx: usize,
+        dx: f64,
+        baseline: f64,
+        links: Arc<Vec<String>>,
+    },
+    Image(ImageBox),
+    Fill(FillRect),
+}
+
+/// An unbreakable slice of a block: a line, a table row, a figure.
+#[derive(Debug, Clone)]
+struct Unit {
+    h: f64,
+    /// Space at the bottom of the unit that may hang into the margin (descenders).
+    slack: f64,
+    pieces: Vec<Piece>,
+    /// Footnotes referenced in this unit.
+    notes: Vec<NoteId>,
+}
+
+/// A block ready for placement.
+struct Plan {
+    block: BlockId,
+    units: Vec<Unit>,
+    /// `breakable[i]`: a frame break is allowed after unit `i`.
+    breakable: Vec<bool>,
+    space_before: f64,
+    space_after: f64,
+    keep_with_next: bool,
+    break_before: bool,
+    page_break: bool,
+    /// Units repeated at the top of each continuation frame (table header rows).
+    repeat: Vec<Unit>,
+    heading: Option<(u8, String)>,
+    /// Paragraph text (widow/orphan statistics apply).
+    is_text: bool,
+}
+
+impl Plan {
+    fn empty(block: BlockId) -> Plan {
+        Plan {
+            block,
+            units: Vec::new(),
+            breakable: Vec::new(),
+            space_before: 0.0,
+            space_after: 0.0,
+            keep_with_next: false,
+            break_before: false,
+            page_break: false,
+            repeat: Vec::new(),
+            heading: None,
+            is_text: false,
+        }
+    }
+
+    /// Height of the smallest chunk that may start a frame.
+    fn first_chunk_height(&self) -> f64 {
+        let mut h = 0.0;
+        for (i, u) in self.units.iter().enumerate() {
+            h += u.h;
+            if self.breakable.get(i).copied().unwrap_or(true) {
+                return h - u.slack;
+            }
+        }
+        h
+    }
+}
+
+/// Break opportunities for a paragraph of `n` lines with widow/orphan control.
+fn paragraph_breaks(n: usize, orphans: usize, widows: usize, keep_together: bool) -> Vec<bool> {
+    (0..n)
+        .map(|i| {
+            let before = i + 1;
+            let after = n - before;
+            !keep_together && after > 0 && before >= orphans.min(n) && after >= widows.min(n)
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct ListState {
+    counters: [u32; 10],
+    ordered: [bool; 10],
+    last_level: u8,
+}
+
+fn plan_blocks(ctx: &Ctx, cache: &mut LayoutCache, blocks: &[Block]) -> Vec<Plan> {
+    let styles = &ctx.doc.styles;
+    let mut plans = Vec::with_capacity(blocks.len());
+    let mut lists = ListState::default();
+    for (bi, block) in blocks.iter().enumerate() {
+        let style = styles.for_block(block);
+        let prev = bi.checked_sub(1).map(|i| blocks[i].role);
+        let is_list = |r: Option<Role>| matches!(r, Some(Role::ListItem { .. }));
+        let mut plan = Plan::empty(block.id);
+        plan.space_before = style.space_before.0;
+        plan.space_after = style.space_after.0;
+        plan.keep_with_next = style.keep_with_next;
+        plan.break_before = style.break_before;
+        let width = ctx.width;
+        match block.role {
+            Role::PageBreak => {
+                plan.page_break = true;
+            }
+            Role::Table => {
+                if let Some(t) = &block.table {
+                    plan_table(ctx, cache, t, &mut plan);
+                }
+                plan.space_before = styles.body.leading.0 * 0.6;
+                plan.space_after = styles.body.leading.0 * 0.6;
+            }
+            Role::Figure => {
+                plan_figure(ctx, cache, block, &mut plan);
+            }
+            Role::ListItem { level, ordered } => {
+                let level = level.clamp(1, 9);
+                if !is_list(prev) {
+                    lists = ListState::default();
+                }
+                let l = level as usize;
+                if level > lists.last_level {
+                    for c in &mut lists.counters[l..] {
+                        *c = 0;
+                    }
+                }
+                for c in &mut lists.counters[l + 1..] {
+                    *c = 0;
+                }
+                if lists.ordered[l] != ordered {
+                    // Switching between bullets and numbers starts a new list.
+                    lists.counters[l] = 0;
+                    lists.ordered[l] = ordered;
+                }
+                if let Some(start) = block.list_start {
+                    lists.counters[l] = start.saturating_sub(1);
+                }
+                lists.counters[l] += 1;
+                lists.last_level = level;
+                let marker = if ordered {
+                    ordinal_marker(lists.counters[l], level)
+                } else {
+                    match level % 2 {
+                        1 => "•".to_string(),
+                        _ => "–".to_string(),
+                    }
+                };
+                let indent = style.left_indent.0 * level as f64;
+                plan.units = ctx.text_units(
+                    cache,
+                    &block.runs,
+                    style,
+                    0.0,
+                    indent,
+                    Some(marker),
+                    width,
+                    0.0,
+                    None,
+                );
+                plan.breakable = paragraph_breaks(
+                    plan.units.len(),
+                    style.orphans as usize,
+                    style.widows as usize,
+                    style.keep_together,
+                );
+                plan.is_text = true;
+                // A list gets a little air above and below the group as a whole.
+                if !is_list(prev) {
+                    plan.space_before += style.leading.0 * 0.35;
+                }
+                if !is_list(blocks.get(bi + 1).map(|b| b.role)) {
+                    plan.space_after += style.leading.0 * 0.35;
+                }
+            }
+            Role::Code => {
+                plan.units = ctx.text_units(
+                    cache,
+                    &block.runs,
+                    style,
+                    0.0,
+                    style.left_indent.0,
+                    None,
+                    width,
+                    0.0,
+                    Some(CODE_BG),
+                );
+                plan.breakable = paragraph_breaks(plan.units.len(), 2, 2, style.keep_together);
+            }
+            _ => {
+                // Following typographic convention, the first paragraph after a
+                // heading, list, quote or figure is not indented.
+                let indent = if block.role == Role::Paragraph
+                    && block.style.is_none()
+                    && prev != Some(Role::Paragraph)
+                {
+                    0.0
+                } else {
+                    style.first_line_indent.0
+                };
+                plan.units = ctx.text_units(
+                    cache,
+                    &block.runs,
+                    style,
+                    indent,
+                    style.left_indent.0,
+                    None,
+                    width,
+                    0.0,
+                    None,
+                );
+                plan.breakable = paragraph_breaks(
+                    plan.units.len(),
+                    style.orphans as usize,
+                    style.widows as usize,
+                    style.keep_together || block.role.is_heading(),
+                );
+                plan.is_text = !block.role.is_heading();
+                if let Role::Heading(l) = block.role {
+                    plan.heading = Some((l, block.text()));
+                }
+            }
+        }
+        plans.push(plan);
+    }
+    plans
+}
+
+fn plan_figure(ctx: &Ctx, cache: &mut LayoutCache, block: &Block, plan: &mut Plan) {
+    let styles = &ctx.doc.styles;
+    let cap_style = &styles.caption;
+    let Some(fig) = &block.figure else {
+        return;
+    };
+    let width = ctx.width;
+    let w_frac = (fig.width as f64).clamp(0.1, 1.0);
+    let mut w = width * w_frac;
+    let (pw, ph) = ctx
+        .doc
+        .asset(fig.asset)
+        .map(|a| (a.width_px.max(1) as f64, a.height_px.max(1) as f64))
+        .unwrap_or((4.0, 3.0));
+    let mut h = w * ph / pw;
+    // Caption first, so the image can shrink to leave room for it.
+    let caption: Vec<Unit> = if block.runs.iter().any(|r| !r.text.trim().is_empty()) {
+        ctx.text_units(
+            cache,
+            &block.runs,
+            cap_style,
+            0.0,
+            0.0,
+            None,
+            width,
+            0.0,
+            None,
+        )
+    } else {
+        Vec::new()
+    };
+    let cap_h: f64 = caption.iter().map(|u| u.h).sum();
+    let gap = if caption.is_empty() {
+        0.0
+    } else {
+        cap_style.space_before.0.max(3.0)
+    };
+    let max_h = (ctx.col_height * 0.8 - cap_h - gap).max(ctx.col_height * 0.25);
+    if h > max_h {
+        w *= max_h / h;
+        h = max_h;
+    }
+    let x = (width - w) / 2.0;
+    let mut pieces = vec![if ctx.doc.asset(fig.asset).is_some() {
+        Piece::Image(ImageBox {
+            rect: Rect { x, y: 0.0, w, h },
+            asset: fig.asset,
+        })
+    } else {
+        Piece::Fill(FillRect {
+            rect: Rect { x, y: 0.0, w, h },
+            color: PLACEHOLDER,
+        })
+    }];
+    let mut y = h + gap;
+    let mut notes = Vec::new();
+    for u in caption {
+        for p in u.pieces {
+            pieces.push(shift_piece(p, 0.0, y));
+        }
+        notes.extend(u.notes);
+        y += u.h;
+    }
+    plan.units = vec![Unit {
+        h: y,
+        slack: 0.0,
+        pieces,
+        notes,
+    }];
+    plan.breakable = vec![false];
+    plan.space_before = styles.body.leading.0 * 0.6;
+    plan.space_after = cap_style.space_after.0.max(styles.body.leading.0 * 0.6);
+}
+
+fn shift_piece(p: Piece, dx: f64, dy: f64) -> Piece {
+    match p {
+        Piece::Line {
+            lines,
+            idx,
+            dx: x,
+            baseline,
+            links,
+        } => Piece::Line {
+            lines,
+            idx,
+            dx: x + dx,
+            baseline: baseline + dy,
+            links,
+        },
+        Piece::Image(mut i) => {
+            i.rect = i.rect.offset(dx, dy);
+            Piece::Image(i)
+        }
+        Piece::Fill(mut f) => {
+            f.rect = f.rect.offset(dx, dy);
+            Piece::Fill(f)
+        }
+    }
+}
+
+/// Natural and minimum widths of a cell's text in points.
+fn measure_cell(ctx: &Ctx, cell: &pm_model::doc::TableCell, style: &ParagraphStyle) -> (f64, f64) {
+    let font = family_of(ctx.fonts, style.family).regular;
+    let f = ctx.book.get(font);
+    let size = style.font_size.0;
+    let space = f.to_pt(ctx.book.shape(font, " ").advance, size);
+    let mut natural: f64 = 0.0;
+    let mut min: f64 = 0.0;
+    for b in &cell.blocks {
+        let text = b.text();
+        let mut line = 0.0;
+        for w in text.split_whitespace() {
+            let ww = f.to_pt(ctx.book.shape(font, w).advance, size);
+            min = min.max(ww.min(size * 8.0));
+            line += ww + space;
+        }
+        natural = natural.max(line);
+    }
+    (natural, min)
+}
+
+fn plan_table(ctx: &Ctx, cache: &mut LayoutCache, t: &pm_model::doc::Table, plan: &mut Plan) {
+    let ncols = t.columns();
+    if ncols == 0 {
+        return;
+    }
+    let style = &ctx.doc.styles.table_cell;
+    let pad_x = style.font_size.0 * 0.5;
+    let pad_y = style.font_size.0 * 0.35;
+    let avail = ctx.width;
+    // Column widths: explicit relative widths, else from content (LAY-09).
+    let mut widths = vec![0.0f64; ncols];
+    if t.col_widths.len() == ncols && t.col_widths.iter().all(|w| *w > 0.0) {
+        let sum: f64 = t.col_widths.iter().map(|w| *w as f64).sum();
+        for (i, w) in t.col_widths.iter().enumerate() {
+            widths[i] = avail * *w as f64 / sum;
+        }
+    } else {
+        let mut nat = vec![0.0f64; ncols];
+        let mut min = vec![0.0f64; ncols];
+        for row in &t.rows {
+            let mut c = 0;
+            for cell in &row.cells {
+                if c >= ncols {
+                    break;
+                }
+                if cell.colspan <= 1 {
+                    let (n, m) = measure_cell(ctx, cell, style);
+                    nat[c] = nat[c].max(n + 2.0 * pad_x);
+                    min[c] = min[c].max(m + 2.0 * pad_x);
+                }
+                c += cell.colspan.max(1) as usize;
+            }
+        }
+        for i in 0..ncols {
+            nat[i] = nat[i].max(min[i]).max(style.font_size.0 * 2.0);
+            min[i] = min[i].max(style.font_size.0 * 1.5);
+        }
+        let sum_nat: f64 = nat.iter().sum();
+        let sum_min: f64 = min.iter().sum();
+        if sum_nat <= avail {
+            for i in 0..ncols {
+                widths[i] = nat[i] * avail / sum_nat;
+            }
+        } else if sum_min >= avail {
+            for i in 0..ncols {
+                widths[i] = min[i] * avail / sum_min;
+            }
+        } else {
+            let extra = avail - sum_min;
+            let flex: f64 = (0..ncols).map(|i| nat[i] - min[i]).sum::<f64>().max(1e-9);
+            for i in 0..ncols {
+                widths[i] = min[i] + extra * (nat[i] - min[i]) / flex;
+            }
+        }
+    }
+    let xs: Vec<f64> = widths
+        .iter()
+        .scan(0.0, |acc, w| {
+            let x = *acc;
+            *acc += w;
+            Some(x)
+        })
+        .collect();
+
+    let header_style = ParagraphStyle {
+        bold: true,
+        ..style.clone()
+    };
+    let nrows = t.rows.len();
+    let header_rows = t.rows.iter().take_while(|r| r.header).count();
+    for (ri, row) in t.rows.iter().enumerate() {
+        let st = if row.header { &header_style } else { style };
+        let mut pieces = Vec::new();
+        let mut notes = Vec::new();
+        let mut row_h: f64 = 0.0;
+        let mut c = 0;
+        for cell in &row.cells {
+            if c >= ncols {
+                break;
+            }
+            let span = (cell.colspan.max(1) as usize).min(ncols - c);
+            let cw: f64 = widths[c..c + span].iter().sum();
+            let inner = (cw - 2.0 * pad_x).max(4.0);
+            let mut y = pad_y;
+            for b in &cell.blocks {
+                let bs = if row.header { &header_style } else { st };
+                for u in ctx.text_units(cache, &b.runs, bs, 0.0, 0.0, None, inner, 0.0, None) {
+                    for p in u.pieces {
+                        pieces.push(shift_piece(p, xs[c] + pad_x, y));
+                    }
+                    notes.extend(u.notes);
+                    y += u.h;
+                }
+            }
+            row_h = row_h.max(y + pad_y);
+            c += span;
+        }
+        let rule = |y: f64, h: f64, color: [u8; 3]| {
+            Piece::Fill(FillRect {
+                rect: Rect {
+                    x: 0.0,
+                    y,
+                    w: avail,
+                    h,
+                },
+                color,
+            })
+        };
+        if ri == 0 {
+            pieces.push(rule(0.0, 0.8, RULE_DARK));
+        }
+        let last = ri + 1 == nrows;
+        if last {
+            pieces.push(rule(row_h - 0.8, 0.8, RULE_DARK));
+        } else if row.header && !t.rows[ri + 1].header {
+            pieces.push(rule(row_h - 0.5, 0.5, RULE_DARK));
+        } else {
+            pieces.push(rule(row_h - 0.25, 0.25, RULE_LIGHT));
+        }
+        let unit = Unit {
+            h: row_h,
+            slack: 0.0,
+            pieces,
+            notes,
+        };
+        if ri < header_rows {
+            let mut rep = unit.clone();
+            if ri == 0 {
+                // The repeated header keeps its top rule; strip nothing.
+                rep.notes.clear();
+            }
+            plan.repeat.push(rep);
+        }
+        plan.units.push(unit);
+    }
+    // Break between rows, but never right after the header rows.
+    plan.breakable = (0..plan.units.len())
+        .map(|i| i + 1 < plan.units.len() && i + 1 > header_rows)
+        .collect();
 }
 
 /// Column rectangles for a page, from the document's page setup (the master).
@@ -209,29 +994,36 @@ struct Cursor {
     col: usize,
     /// Distance used from the top of the current column.
     used: f64,
-    /// True until the first line is placed in the current column.
+    /// True until something is placed in the current column.
     fresh: bool,
     thread: usize,
+    /// Footnotes waiting for the foot of the current column.
+    foot: Vec<NoteId>,
+    foot_h: f64,
 }
 
-/// Lay out the first story of `doc` with autoflow.
-pub fn layout(
-    doc: &Document,
-    book: &FontBook,
-    fonts: &Fonts,
-    cache: &mut LayoutCache,
-    opts: &FlowOptions,
-) -> LayoutResult {
-    let setup = &doc.setup;
-    let mut pages: Vec<PageLayout> = Vec::new();
-    let mut overset_lines = 0usize;
+struct Placer<'a> {
+    ctx: &'a Ctx<'a>,
+    setup: &'a PageSetup,
+    pages: Vec<PageLayout>,
+    cur: Cursor,
+    note_plans: HashMap<NoteId, Vec<Unit>>,
+    note_gap: f64,
+    sep_h: f64,
+    outline: Vec<OutlineEntry>,
+    last_filled: Option<(usize, usize)>,
+    max_pages: usize,
+    overset: bool,
+    widows_orphans: usize,
+}
 
-    let new_page = |pages: &mut Vec<PageLayout>| {
-        let index = pages.len();
+impl Placer<'_> {
+    fn new_page(&mut self) {
+        let setup = self.setup;
+        let index = self.pages.len();
         let m = setup.page_margins(index);
         let b = setup.page_bleed(index);
-        let cols = columns_for_page(setup, index);
-        let frames = cols
+        let frames = columns_for_page(setup, index)
             .iter()
             .map(|r| TextFrame {
                 rect: *r,
@@ -240,7 +1032,7 @@ pub fn layout(
                 is_last: false,
             })
             .collect();
-        pages.push(PageLayout {
+        self.pages.push(PageLayout {
             index,
             width: setup.size.width.0,
             height: setup.size.height.0,
@@ -253,219 +1045,589 @@ pub fn layout(
             bleed: [b.top.0, b.right.0, b.bottom.0, b.left.0],
             frames,
             runs: Vec::new(),
+            rects: Vec::new(),
+            images: Vec::new(),
+            links: Vec::new(),
+            blocks: Vec::new(),
             folio: Vec::new(),
         });
-    };
-    new_page(&mut pages);
+    }
 
-    let regular = book.get(fonts.text.regular);
-    let ascent_ratio = regular.ascender as f64 / regular.units_per_em as f64;
+    fn rect(&self) -> Rect {
+        self.pages[self.cur.page].frames[self.cur.col].rect
+    }
 
-    let Some(story) = doc.stories.first() else {
-        return LayoutResult {
-            pages,
-            overset_lines: 0,
-        };
-    };
-
-    let mut cur = Cursor {
-        page: 0,
-        col: 0,
-        used: 0.0,
-        fresh: true,
-        thread: 0,
-    };
-    let mut ordinal = 0usize;
-    let mut last_filled: Option<(usize, usize)> = None;
-
-    // Compose (or fetch) every block at the column width of the page it starts on.
-    let compose_block = |cache: &mut LayoutCache,
-                         block: &Block,
-                         style: &ParagraphStyle,
-                         ord: Option<usize>,
-                         follows: bool,
-                         width: f64| {
-        let spec = spec_for(block, style, fonts, ord, follows);
-        let key = cache_key(&spec, width);
-        if let Some(l) = cache.paragraphs.get(&key) {
-            cache.hits += 1;
-            return l.clone();
-        }
-        cache.misses += 1;
-        let lines = Arc::new(compose(book, &spec, &|_| width));
-        cache.paragraphs.insert(key, lines.clone());
-        lines
-    };
-
-    let blocks = &story.blocks;
-    let mut bi = 0;
-    'blocks: while bi < blocks.len() {
-        let block = &blocks[bi];
-        let style = doc.styles.for_role(block.role);
-        ordinal = match block.role {
-            Role::ListItem { ordered: true, .. } => ordinal + 1,
-            _ => 0,
-        };
-        let ord = matches!(block.role, Role::ListItem { ordered: true, .. }).then_some(ordinal);
-
-        let col_rect = |pages: &Vec<PageLayout>, c: &Cursor| pages[c.page].frames[c.col].rect;
-        let width = col_rect(&pages, &cur).w;
-        let follows = bi > 0 && blocks[bi - 1].role == Role::Paragraph;
-        let lines = compose_block(cache, block, style, ord, follows, width);
-        let leading = style.leading.0;
-        let first_baseline = style.font_size.0 * ascent_ratio;
-
-        // Space before is dropped at the top of a column. A list gets a little
-        // air above and below the group as a whole.
-        let is_list = |r: Role| matches!(r, Role::ListItem { .. });
-        let mut before = if cur.fresh { 0.0 } else { style.space_before.0 };
-        if is_list(block.role) && bi > 0 && !is_list(blocks[bi - 1].role) && !cur.fresh {
-            before += style.leading.0 * 0.35;
-        }
-        let list_after =
-            is_list(block.role) && blocks.get(bi + 1).is_some_and(|n| !is_list(n.role));
-
-        // Keep-with-next: require this block plus the next block's first lines.
-        let keep_lines = lines.len();
-        let mut keep_extra = 0.0;
-        if style.keep_with_next && bi + 1 < blocks.len() {
-            let nb = &blocks[bi + 1];
-            let ns = doc.styles.for_role(nb.role);
-            let nlines = compose_block(cache, nb, ns, None, block.role == Role::Paragraph, width);
-            let take = (ns.orphans as usize).min(nlines.len());
-            keep_extra = style.space_after.0 + ns.space_before.0 + take as f64 * ns.leading.0;
-        }
-
-        let mut li = 0usize;
-        let mut first_in_block = true;
-        while li < lines.len() {
-            let rect = col_rect(&pages, &cur);
-            let space_before = if first_in_block && !cur.fresh {
-                before
-            } else {
-                0.0
-            };
-            let avail = rect.h - cur.used - space_before;
-            let fit = if avail <= 0.0 {
-                0
-            } else {
-                ((avail - first_baseline + leading).max(0.0) / leading).floor() as usize
-            };
-            let remaining = lines.len() - li;
-            let mut n = fit.min(remaining);
-
-            // Keep-with-next and widow/orphan rules (LAY-05).
-            if first_in_block && n == remaining && style.keep_with_next && !cur.fresh {
-                let needed = space_before
-                    + first_baseline
-                    + (keep_lines as f64 - 1.0) * leading
-                    + keep_extra;
-                if needed > rect.h - cur.used {
-                    n = 0;
+    fn note_height(&self, notes: &[NoteId], already: usize) -> f64 {
+        let mut h = 0.0;
+        let mut count = already;
+        for n in notes {
+            if let Some(units) = self.note_plans.get(n) {
+                if count == 0 {
+                    h += self.sep_h;
+                } else {
+                    h += self.note_gap;
                 }
+                h += units.iter().map(|u| u.h).sum::<f64>();
+                count += 1;
             }
-            if n < remaining {
-                let orphans = style.orphans as usize;
-                let widows = style.widows as usize;
-                if n < orphans.min(remaining) {
-                    n = 0;
-                } else if remaining - n < widows && remaining > widows {
-                    n = remaining - widows;
-                    if n < orphans {
-                        n = 0;
-                    }
-                }
-            }
-            if n == 0 && cur.fresh {
-                // Not even one line fits in an empty column: place one anyway to
-                // guarantee progress (the frame is simply too small).
-                n = 1;
-            }
+        }
+        h
+    }
 
-            if n > 0 {
-                let top = rect.y + cur.used + space_before;
-                for (k, line) in lines[li..li + n].iter().enumerate() {
-                    let baseline = top + first_baseline + k as f64 * leading;
+    /// Footnotes in `notes` not yet queued in this column.
+    fn new_notes(&self, notes: &[NoteId]) -> Vec<NoteId> {
+        notes
+            .iter()
+            .filter(|n| !self.cur.foot.contains(n) && self.note_plans.contains_key(n))
+            .copied()
+            .collect()
+    }
+
+    fn flush_footnotes(&mut self) {
+        if self.cur.foot.is_empty() {
+            return;
+        }
+        let rect = self.rect();
+        let mut y = rect.bottom() - self.cur.foot_h;
+        let page = self.cur.page;
+        // Separator rule: a third of the column, a hairline above the notes.
+        self.pages[page].rects.push(FillRect {
+            rect: Rect {
+                x: rect.x,
+                y: y + self.sep_h * 0.45,
+                w: rect.w / 3.0,
+                h: 0.4,
+            },
+            color: RULE_DARK,
+        });
+        y += self.sep_h;
+        let notes = std::mem::take(&mut self.cur.foot);
+        for (k, n) in notes.iter().enumerate() {
+            if k > 0 {
+                y += self.note_gap;
+            }
+            let units = self.note_plans.get(n).cloned().unwrap_or_default();
+            for u in &units {
+                self.emit(u, rect.x, y, None);
+                y += u.h;
+            }
+        }
+        self.cur.foot_h = 0.0;
+    }
+
+    /// Move to the next frame in the thread. Returns false at the page limit.
+    fn advance(&mut self) -> bool {
+        self.flush_footnotes();
+        self.cur.col += 1;
+        self.cur.used = 0.0;
+        self.cur.fresh = true;
+        self.cur.thread += 1;
+        if self.cur.col >= self.pages[self.cur.page].frames.len() {
+            if self.pages.len() >= self.max_pages {
+                self.cur.col -= 1;
+                self.overset = true;
+                return false;
+            }
+            self.new_page();
+            self.cur.page += 1;
+            self.cur.col = 0;
+        }
+        true
+    }
+
+    fn new_page_start(&mut self) -> bool {
+        let page_empty =
+            self.pages[self.cur.page].blocks.is_empty() && self.cur.col == 0 && self.cur.fresh;
+        if page_empty {
+            return true;
+        }
+        let page = self.cur.page;
+        loop {
+            if !self.advance() {
+                return false;
+            }
+            if self.cur.page != page {
+                return true;
+            }
+        }
+    }
+
+    fn emit(&mut self, u: &Unit, x: f64, top: f64, block: Option<BlockId>) {
+        let book = self.ctx.book;
+        let page = &mut self.pages[self.cur.page];
+        let mut area: Option<Rect> = None;
+        for p in &u.pieces {
+            match p {
+                Piece::Line {
+                    lines,
+                    idx,
+                    dx,
+                    baseline,
+                    links,
+                } => {
+                    let line = &lines[*idx];
+                    let base = top + baseline;
+                    let mut deco_span: Option<(f64, f64, u8, f64, [u8; 3])> = None;
+                    let mut link_span: Option<(f64, f64, u32)> = None;
+                    let flush_deco = |page: &mut PageLayout, s: (f64, f64, u8, f64, [u8; 3])| {
+                        let (x0, x1, deco, size, color) = s;
+                        let th = (size * 0.06).max(0.35);
+                        if deco & UNDERLINE != 0 {
+                            page.rects.push(FillRect {
+                                rect: Rect {
+                                    x: x0,
+                                    y: base + size * 0.12,
+                                    w: x1 - x0,
+                                    h: th,
+                                },
+                                color,
+                            });
+                        }
+                        if deco & STRIKE != 0 {
+                            page.rects.push(FillRect {
+                                rect: Rect {
+                                    x: x0,
+                                    y: base - size * 0.28,
+                                    w: x1 - x0,
+                                    h: th,
+                                },
+                                color,
+                            });
+                        }
+                    };
                     for f in &line.fragments {
-                        pages[cur.page].runs.push(GlyphRun {
-                            x: rect.x + f.x,
-                            y: baseline,
+                        let fx = x + dx + f.x;
+                        let fw = book.get(f.font).to_pt(f.shaped.advance, f.size);
+                        page.runs.push(GlyphRun {
+                            x: fx,
+                            y: base - f.rise,
                             font: f.font,
                             size: f.size,
                             shaped: f.shaped.clone(),
+                            color: f.color,
                         });
+                        let r = Rect {
+                            x: fx,
+                            y: base - f.size * 0.8,
+                            w: fw,
+                            h: f.size * 1.05,
+                        };
+                        area = Some(area.map_or(r, |a| a.union(r)));
+                        // Decorations merge across neighbouring fragments.
+                        match deco_span {
+                            Some(s) if f.deco == s.2 && f.deco != 0 && fx - s.1 < f.size => {
+                                deco_span = Some((s.0, fx + fw, s.2, s.3, s.4));
+                            }
+                            other => {
+                                if let Some(s) = other {
+                                    flush_deco(page, s);
+                                }
+                                deco_span =
+                                    (f.deco != 0).then_some((fx, fx + fw, f.deco, f.size, f.color));
+                            }
+                        }
+                        let is_link = f.tag & LINK_TAG != 0;
+                        match link_span {
+                            Some(s) if is_link && f.tag == s.2 => {
+                                link_span = Some((s.0, fx + fw, s.2));
+                            }
+                            other => {
+                                if let Some((x0, x1, tag)) = other {
+                                    if let Some(uri) = links.get((tag & !LINK_TAG) as usize) {
+                                        page.links.push(LinkArea {
+                                            rect: Rect {
+                                                x: x0,
+                                                y: base - f.size * 0.8,
+                                                w: x1 - x0,
+                                                h: f.size * 1.05,
+                                            },
+                                            uri: uri.clone(),
+                                        });
+                                    }
+                                }
+                                link_span = is_link.then_some((fx, fx + fw, f.tag));
+                            }
+                        }
+                    }
+                    if let Some(s) = deco_span {
+                        flush_deco(page, s);
+                    }
+                    if let Some((x0, x1, tag)) = link_span {
+                        if let Some(uri) = links.get((tag & !LINK_TAG) as usize) {
+                            let size = line.fragments.last().map_or(10.0, |f| f.size);
+                            page.links.push(LinkArea {
+                                rect: Rect {
+                                    x: x0,
+                                    y: base - size * 0.8,
+                                    w: x1 - x0,
+                                    h: size * 1.05,
+                                },
+                                uri: uri.clone(),
+                            });
+                        }
                     }
                 }
-                pages[cur.page].frames[cur.col].thread_index = cur.thread;
-                last_filled = Some((cur.page, cur.col));
-                cur.used += space_before
-                    + first_baseline
-                    + (n as f64 - 1.0) * leading
-                    + (leading - first_baseline).max(0.0);
-                cur.fresh = false;
-                li += n;
-                first_in_block = false;
-            }
-            if li < lines.len() || n == 0 {
-                // Advance to the next frame in the thread.
-                cur.col += 1;
-                cur.used = 0.0;
-                cur.fresh = true;
-                cur.thread += 1;
-                if cur.col >= pages[cur.page].frames.len() {
-                    if pages.len() >= opts.max_pages {
-                        overset_lines += lines.len() - li;
-                        for b in &blocks[bi + 1..] {
-                            let s = doc.styles.for_role(b.role);
-                            overset_lines += compose_block(cache, b, s, None, true, width).len();
-                        }
-                        let p = cur.page;
-                        if let Some(f) = pages[p].frames.last_mut() {
-                            f.overset = true;
-                        }
-                        break 'blocks;
-                    }
-                    new_page(&mut pages);
-                    cur.page += 1;
-                    cur.col = 0;
+                Piece::Image(i) => {
+                    let r = i.rect.offset(x, top);
+                    page.images.push(ImageBox {
+                        rect: r,
+                        asset: i.asset,
+                    });
+                    area = Some(area.map_or(r, |a| a.union(r)));
                 }
-                if li >= lines.len() {
-                    break;
+                Piece::Fill(f) => {
+                    let r = f.rect.offset(x, top);
+                    page.rects.push(FillRect {
+                        rect: r,
+                        color: f.color,
+                    });
+                    area = Some(area.map_or(r, |a| a.union(r)));
                 }
             }
         }
-        if !cur.fresh {
-            cur.used += style.space_after.0;
-            if list_after {
-                cur.used += style.leading.0 * 0.35;
+        if let (Some(block), Some(mut r)) = (block, area) {
+            // Hit areas span the full column width and the unit height.
+            let col = page.frames[self.cur.col].rect;
+            r = r.union(Rect {
+                x: col.x,
+                y: top,
+                w: col.w,
+                h: u.h,
+            });
+            match page.blocks.last_mut() {
+                Some(last) if last.block == block && (r.y - last.rect.bottom()).abs() < 1.0 => {
+                    last.rect = last.rect.union(r);
+                }
+                _ => page.blocks.push(BlockArea { block, rect: r }),
             }
         }
-        bi += 1;
     }
 
-    // Remove empty trailing pages created by a final column advance.
-    while pages.len() > 1 && pages.last().is_some_and(|p| p.runs.is_empty()) {
-        pages.pop();
+    /// Place one planned block. Returns false when the page limit stopped the flow.
+    fn place(&mut self, plan: &Plan, next: Option<&Plan>) -> bool {
+        if plan.page_break {
+            return self.new_page_start();
+        }
+        if plan.break_before && !self.new_page_start() {
+            return false;
+        }
+        let n = plan.units.len();
+        let mut i = 0;
+        let mut first = true;
+        while i < n {
+            let rect = self.rect();
+            let sb = if first && !self.cur.fresh {
+                plan.space_before
+            } else {
+                0.0
+            };
+            // How many units fit, and how many of those end at a legal break.
+            let mut y = self.cur.used + sb;
+            let mut queued = self.cur.foot.len();
+            let mut foot = self.cur.foot_h;
+            let mut fit = 0;
+            let mut legal = 0;
+            let mut ends: Vec<(f64, f64)> = Vec::new();
+            for j in i..n {
+                let u = &plan.units[j];
+                let nn = self.new_notes(&u.notes);
+                let nh = self.note_height(&nn, queued);
+                if y + u.h - u.slack + foot + nh > rect.h + 0.01 {
+                    break;
+                }
+                y += u.h;
+                foot += nh;
+                queued += nn.len();
+                fit += 1;
+                ends.push((y, foot));
+                if j + 1 == n || plan.breakable[j] {
+                    legal = fit;
+                }
+            }
+            let mut take = legal;
+            // Keep-with-next: the whole block plus the start of the next one.
+            if take == n - i && first && plan.keep_with_next && !self.cur.fresh {
+                if let Some(nx) = next {
+                    let (end_y, end_foot) = ends.last().copied().unwrap_or((y, foot));
+                    let need = plan.space_after + nx.space_before + nx.first_chunk_height();
+                    if end_y + need + end_foot > rect.h + 0.01 {
+                        take = 0;
+                    }
+                }
+            }
+            if take == 0 && self.cur.fresh {
+                // Nothing legal fits in an empty frame: break wherever it fits
+                // (or place one unit) to guarantee progress.
+                take = fit.max(1).min(n - i);
+            }
+            if take > 0 {
+                let top0 = rect.y + self.cur.used + sb;
+                let mut top = top0;
+                for j in i..i + take {
+                    let u = &plan.units[j];
+                    if let (0, Some((level, title))) = (j, &plan.heading) {
+                        self.outline.push(OutlineEntry {
+                            level: *level,
+                            title: title.clone(),
+                            page: self.cur.page,
+                            y: top,
+                            block: plan.block,
+                        });
+                    }
+                    self.emit(u, rect.x, top, Some(plan.block));
+                    let nn = self.new_notes(&u.notes);
+                    let nh = self.note_height(&nn, self.cur.foot.len());
+                    self.cur.foot.extend(nn);
+                    self.cur.foot_h += nh;
+                    top += u.h;
+                }
+                if plan.is_text && i + take < n && n > 1 {
+                    let left_after = n - i - take;
+                    if take < 2 || left_after < 2 {
+                        self.widows_orphans += 1;
+                    }
+                }
+                let page = self.cur.page;
+                self.pages[page].frames[self.cur.col].thread_index = self.cur.thread;
+                self.last_filled = Some((page, self.cur.col));
+                self.cur.used = top - rect.y;
+                self.cur.fresh = false;
+                i += take;
+                first = false;
+            }
+            if i < n {
+                if !self.advance() {
+                    return false;
+                }
+                // Repeat table header rows at the top of the continuation.
+                if i > 0 && !plan.repeat.is_empty() {
+                    let rect = self.rect();
+                    let mut top = rect.y;
+                    for u in &plan.repeat {
+                        self.emit(u, rect.x, top, Some(plan.block));
+                        top += u.h;
+                    }
+                    self.cur.used = top - rect.y;
+                    self.cur.fresh = false;
+                }
+            }
+        }
+        if !self.cur.fresh {
+            self.cur.used += plan.space_after;
+        }
+        true
     }
-    if let Some((p, c)) = last_filled {
-        if let Some(f) = pages.get_mut(p).and_then(|pg| pg.frames.get_mut(c)) {
+}
+
+/// Lay out the first story of `doc` with autoflow.
+pub fn layout(
+    doc: &Document,
+    book: &FontBook,
+    fonts: &Fonts,
+    cache: &mut LayoutCache,
+    opts: &FlowOptions,
+) -> LayoutResult {
+    let setup = &doc.setup;
+    let col0 = columns_for_page(setup, 0)[0];
+
+    // Note numbering in reading order, footnotes and endnotes counted separately.
+    let mut note_tags = HashMap::new();
+    let mut tag_notes = Vec::new();
+    let mut counts = [0usize; 2];
+    for b in doc.stories.iter().flat_map(|s| s.blocks.iter()) {
+        let mut visit = |runs: &[Run]| {
+            for r in runs {
+                if let Some(id) = r.note {
+                    if note_tags.contains_key(&id) {
+                        continue;
+                    }
+                    if let Some(note) = doc.note(id) {
+                        let k = (note.kind == NoteKind::Endnote) as usize;
+                        counts[k] += 1;
+                        tag_notes.push(id);
+                        note_tags.insert(id, (tag_notes.len() as u32, counts[k]));
+                    }
+                }
+            }
+        };
+        visit(&b.runs);
+        if let Some(t) = &b.table {
+            for c in t.rows.iter().flat_map(|r| r.cells.iter()) {
+                for cb in &c.blocks {
+                    visit(&cb.runs);
+                }
+            }
+        }
+    }
+
+    let ctx = Ctx {
+        doc,
+        book,
+        fonts,
+        note_tags,
+        tag_notes,
+        width: col0.w,
+        col_height: col0.h,
+    };
+
+    // Footnote bodies, composed at the column width.
+    let fstyle = &doc.styles.footnote;
+    let mut note_plans = HashMap::new();
+    let mut endnotes: Vec<(usize, NoteId)> = Vec::new();
+    for note in &doc.notes {
+        let Some(&(_, number)) = ctx.note_tags.get(&note.id) else {
+            continue;
+        };
+        if note.kind == NoteKind::Endnote {
+            endnotes.push((number, note.id));
+            continue;
+        }
+        let mut units = Vec::new();
+        for (k, b) in note.blocks.iter().enumerate() {
+            let mut runs = b.runs.clone();
+            if k == 0 {
+                runs.insert(0, Run::plain(format!("{number}\u{2002}")));
+            }
+            units
+                .extend(ctx.text_units(cache, &runs, fstyle, 0.0, 0.0, None, ctx.width, 0.0, None));
+        }
+        if units.is_empty() {
+            units = ctx.text_units(
+                cache,
+                &[Run::plain(format!("{number}"))],
+                fstyle,
+                0.0,
+                0.0,
+                None,
+                ctx.width,
+                0.0,
+                None,
+            );
+        }
+        note_plans.insert(note.id, units);
+    }
+
+    let mut placer = Placer {
+        ctx: &ctx,
+        setup,
+        pages: Vec::new(),
+        cur: Cursor {
+            page: 0,
+            col: 0,
+            used: 0.0,
+            fresh: true,
+            thread: 0,
+            foot: Vec::new(),
+            foot_h: 0.0,
+        },
+        note_plans,
+        note_gap: fstyle.leading.0 * 0.25,
+        sep_h: fstyle.leading.0 * 1.1,
+        outline: Vec::new(),
+        last_filled: None,
+        max_pages: opts.max_pages.max(1),
+        overset: false,
+        widows_orphans: 0,
+    };
+    placer.new_page();
+
+    let Some(story) = doc.stories.first() else {
+        return finish(placer, doc, book, fonts, opts, 0);
+    };
+
+    let mut plans = plan_blocks(&ctx, cache, &story.blocks);
+    // Endnotes gather at the end of the story under a "Notes" heading.
+    if !endnotes.is_empty() {
+        endnotes.sort();
+        let mut extra = vec![Block::new(
+            BlockId(0),
+            Role::Heading(2),
+            vec![Run::plain("Notes")],
+        )];
+        for (number, id) in &endnotes {
+            if let Some(note) = doc.note(*id) {
+                for (k, b) in note.blocks.iter().enumerate() {
+                    let mut nb = b.clone();
+                    nb.role = Role::Paragraph;
+                    nb.style = None;
+                    if k == 0 {
+                        nb.runs.insert(0, Run::plain(format!("{number}.\u{2002}")));
+                    }
+                    extra.push(nb);
+                }
+            }
+        }
+        let mut more = plan_blocks(&ctx, cache, &extra);
+        for p in more.iter_mut().skip(1) {
+            p.space_before = fstyle.leading.0 * 0.3;
+        }
+        plans.extend(more);
+    }
+
+    let mut overset_lines = 0;
+    for k in 0..plans.len() {
+        if !placer.place(&plans[k], plans.get(k + 1)) {
+            overset_lines = plans[k..]
+                .iter()
+                .map(|p| p.units.len())
+                .sum::<usize>()
+                .max(1);
+            break;
+        }
+    }
+    placer.flush_footnotes();
+    finish(placer, doc, book, fonts, opts, overset_lines)
+}
+
+fn finish(
+    mut placer: Placer,
+    doc: &Document,
+    book: &FontBook,
+    fonts: &Fonts,
+    opts: &FlowOptions,
+    overset_lines: usize,
+) -> LayoutResult {
+    let setup = &doc.setup;
+    if placer.overset {
+        let p = placer.cur.page;
+        if let Some(f) = placer.pages[p].frames.last_mut() {
+            f.overset = true;
+        }
+    }
+    // Remove empty trailing pages created by a final column advance.
+    while placer.pages.len() > 1
+        && placer
+            .pages
+            .last()
+            .is_some_and(|p| p.runs.is_empty() && p.images.is_empty() && p.rects.is_empty())
+    {
+        placer.pages.pop();
+    }
+    if let Some((p, c)) = placer.last_filled {
+        if let Some(f) = placer.pages.get_mut(p).and_then(|pg| pg.frames.get_mut(c)) {
             f.is_last = true;
         }
     }
-
+    let mut pages = placer.pages;
+    let outline = placer.outline;
     if opts.folios {
         add_folios(&mut pages, setup, book, fonts);
+    }
+    if opts.running_heads {
+        add_running_heads(&mut pages, setup, book, fonts, doc, &outline);
     }
     LayoutResult {
         pages,
         overset_lines,
+        outline,
+        widows_orphans: placer.widows_orphans,
     }
 }
 
 /// Page numbers centred in the bottom margin (master-page item, STY-04).
 fn add_folios(pages: &mut [PageLayout], setup: &PageSetup, book: &FontBook, fonts: &Fonts) {
     let size = 9.0;
-    let font = fonts.text.regular;
+    let font = fonts.serif.regular;
     for p in pages.iter_mut() {
         let text = (p.index + 1).to_string();
         let shaped = book.shape(font, &text);
@@ -478,6 +1640,84 @@ fn add_folios(pages: &mut [PageLayout], setup: &PageSetup, book: &FontBook, font
             font,
             size,
             shaped,
+            color: [0x1a, 0x1a, 0x1a],
+        });
+    }
+}
+
+/// Running heads (STY-04): the book title on left pages, the current chapter on
+/// right pages; none on the first page or where a chapter starts.
+fn add_running_heads(
+    pages: &mut [PageLayout],
+    setup: &PageSetup,
+    book: &FontBook,
+    fonts: &Fonts,
+    doc: &Document,
+    outline: &[OutlineEntry],
+) {
+    // Chapters are H1s, unless the only H1 is the title, then H2s.
+    let h1 = outline.iter().filter(|o| o.level == 1).count();
+    let chapter_level = if h1 >= 2 { 1 } else { 2 };
+    let chapters: Vec<&OutlineEntry> = outline
+        .iter()
+        .filter(|o| o.level == chapter_level)
+        .collect();
+    let title = if !doc.meta.title.trim().is_empty() {
+        doc.meta.title.clone()
+    } else {
+        outline
+            .iter()
+            .find(|o| o.level == 1)
+            .map(|o| o.title.clone())
+            .unwrap_or_default()
+    };
+    if chapters.is_empty() && title.is_empty() {
+        return;
+    }
+    let size = 7.5;
+    let font = fonts.sans.regular;
+    for p in pages.iter_mut() {
+        if p.index == 0 || p.runs.is_empty() {
+            continue;
+        }
+        if chapters.iter().any(|c| c.page == p.index)
+            || outline.iter().any(|o| o.page == p.index && o.level == 1)
+        {
+            continue;
+        }
+        let left_page = setup.facing_pages && p.index % 2 == 1;
+        let current = chapters
+            .iter()
+            .rev()
+            .find(|c| c.page < p.index)
+            .map(|c| c.title.clone());
+        let text = if left_page || !setup.facing_pages && current.is_none() {
+            title.clone()
+        } else {
+            current.unwrap_or_else(|| title.clone())
+        };
+        let text = text.trim().to_uppercase();
+        if text.is_empty() {
+            continue;
+        }
+        let shaped = book.shape(font, &text);
+        let w = book.get(font).to_pt(shaped.advance, size);
+        let m = setup.page_margins(p.index);
+        let x = if !setup.facing_pages {
+            (p.width - w) / 2.0
+        } else if left_page {
+            m.left.0
+        } else {
+            p.width - m.right.0 - w
+        };
+        let y = m.top.0 * 0.55 + size * 0.35;
+        p.folio.push(GlyphRun {
+            x,
+            y,
+            font,
+            size,
+            shaped,
+            color: FURNITURE,
         });
     }
 }
@@ -491,8 +1731,9 @@ pub fn mm(v: f64) -> Pt {
 mod tests {
     use super::*;
     use pm_model::doc::StyleSheet;
+    use pm_model::doc::{Block, Figure, NoteKind, Run, Table, TableCell, TableRow};
     use pm_model::page::{find_preset, Insets, PageSetup};
-    use pm_text::font::load_bundled_serif;
+    use pm_text::font::load_bundled;
 
     pub(crate) fn sample_text(chapters: usize) -> String {
         let mut s = String::new();
@@ -527,15 +1768,9 @@ mod tests {
 
     fn run(doc: &Document) -> (LayoutResult, FontBook, LayoutCache) {
         let mut book = FontBook::default();
-        let fam = load_bundled_serif(&mut book).unwrap();
+        let fonts = load_bundled(&mut book).unwrap();
         let mut cache = LayoutCache::default();
-        let r = layout(
-            doc,
-            &book,
-            &Fonts { text: fam },
-            &mut cache,
-            &FlowOptions::default(),
-        );
+        let r = layout(doc, &book, &fonts, &mut cache, &FlowOptions::default());
         (r, book, cache)
     }
 
@@ -602,11 +1837,7 @@ mod tests {
         let src = sample_text(6);
         let doc = Document::from_simple_markdown(setup("A6"), StyleSheet::book(Pt(9.0)), &src);
         let (r, book, _) = run(&doc);
-        let bold = Fonts {
-            text: load_bundled_serif(&mut FontBook::default()).unwrap(),
-        }
-        .text
-        .bold;
+        let bold = load_bundled(&mut FontBook::default()).unwrap().serif.bold;
         let _ = book;
         for p in &r.pages {
             for f in &p.frames {
@@ -635,9 +1866,7 @@ mod tests {
         let src = sample_text(4);
         let mut doc = Document::from_simple_markdown(setup("A4"), StyleSheet::book(Pt(10.0)), &src);
         let mut book = FontBook::default();
-        let fonts = Fonts {
-            text: load_bundled_serif(&mut book).unwrap(),
-        };
+        let fonts = load_bundled(&mut book).unwrap();
         let mut cache = LayoutCache::default();
         let a4 = layout(&doc, &book, &fonts, &mut cache, &FlowOptions::default());
         doc.setup = setup("A6");
@@ -656,9 +1885,7 @@ mod tests {
         let src = sample_text(3);
         let doc = Document::from_simple_markdown(setup("A6"), StyleSheet::book(Pt(10.0)), &src);
         let mut book = FontBook::default();
-        let fonts = Fonts {
-            text: load_bundled_serif(&mut book).unwrap(),
-        };
+        let fonts = load_bundled(&mut book).unwrap();
         let mut cache = LayoutCache::default();
         let r = layout(
             &doc,
@@ -668,6 +1895,7 @@ mod tests {
             &FlowOptions {
                 max_pages: 2,
                 folios: false,
+                running_heads: false,
             },
         );
         assert_eq!(r.pages.len(), 2);
@@ -693,5 +1921,225 @@ mod tests {
         let doc = Document::new(setup("A4"), StyleSheet::book(Pt(10.0)));
         let (r, _, _) = run(&doc);
         assert_eq!(r.pages.len(), 1);
+    }
+
+    fn para(d: &mut Document, s: pm_model::doc::StoryId, t: &str) {
+        d.push_block(s, Role::Paragraph, vec![Run::plain(t)]);
+    }
+
+    const LONG: &str = "Text flows from frame to frame, and when the page size changes, every \
+        paragraph is composed again so that the spacing stays even and the lines remain \
+        comfortable to read.";
+
+    #[test]
+    fn footnotes_sit_at_the_foot_of_the_page_they_are_referenced_on() {
+        let mut d = Document::new(setup("A5"), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        let mut ids = Vec::new();
+        for i in 0..40 {
+            let n = d.add_note(
+                NoteKind::Footnote,
+                vec![Block::new(
+                    BlockId(0),
+                    Role::Paragraph,
+                    vec![Run::plain(format!("Note body {i}."))],
+                )],
+            );
+            ids.push(n);
+            d.push_block(s, Role::Paragraph, vec![Run::plain(LONG), Run::note_ref(n)]);
+        }
+        d.assign_ids();
+        let (r, _, _) = run(&d);
+        assert_eq!(r.overset_lines, 0);
+        for p in &r.pages {
+            let body_bottom = p
+                .runs
+                .iter()
+                .filter(|g| g.size > 8.5)
+                .map(|g| g.y)
+                .fold(0.0, f64::max);
+            let notes: Vec<&GlyphRun> = p.runs.iter().filter(|g| g.shaped.text == "Note").collect();
+            for n in &notes {
+                assert!(
+                    n.y > body_bottom,
+                    "note above body text on page {}",
+                    p.index
+                );
+                assert!(n.y <= p.margins.bottom() + 0.01, "note below margin");
+            }
+            // Every reference mark on the page has its note on the same page.
+            let refs = p
+                .runs
+                .iter()
+                .filter(|g| g.size < 7.0 && g.shaped.text.chars().all(|c| c.is_ascii_digit()))
+                .count();
+            assert_eq!(refs, notes.len(), "page {}", p.index);
+        }
+        let total: usize = r
+            .pages
+            .iter()
+            .map(|p| p.runs.iter().filter(|g| g.shaped.text == "Note").count())
+            .sum();
+        assert_eq!(total, 40);
+    }
+
+    #[test]
+    fn tables_break_between_rows_and_repeat_the_header() {
+        let mut d = Document::new(setup("A6"), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        let mut rows = vec![TableRow {
+            cells: vec![
+                TableCell::text("Size"),
+                TableCell::text("Width"),
+                TableCell::text("Height"),
+            ],
+            header: true,
+        }];
+        for i in 0..60 {
+            rows.push(TableRow {
+                cells: vec![
+                    TableCell::text(format!("Row{i}")),
+                    TableCell::text("148 mm"),
+                    TableCell::text("210 mm"),
+                ],
+                header: false,
+            });
+        }
+        let mut b = Block::new(BlockId(0), Role::Table, vec![]);
+        b.table = Some(Box::new(Table {
+            rows,
+            col_widths: vec![],
+        }));
+        d.push(s, b);
+        d.assign_ids();
+        let (r, book, _) = run(&d);
+        assert!(r.pages.len() >= 2);
+        for p in &r.pages {
+            let headers = p.runs.iter().filter(|g| g.shaped.text == "Size").count();
+            assert_eq!(headers, 1, "header row on page {}", p.index);
+            for g in &p.runs {
+                let right = g.x + book.get(g.font).to_pt(g.shaped.advance, g.size);
+                assert!(right <= p.margins.right() + 0.5);
+            }
+        }
+        let all: usize = r
+            .pages
+            .iter()
+            .map(|p| {
+                p.runs
+                    .iter()
+                    .filter(|g| g.shaped.text.starts_with("Row"))
+                    .count()
+            })
+            .sum();
+        assert_eq!(all, 60);
+    }
+
+    #[test]
+    fn figures_scale_to_the_column_and_keep_their_caption() {
+        let mut d = Document::new(setup("A5"), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        para(&mut d, s, LONG);
+        let a = d.add_asset("p.png", "image/png", vec![], 4000, 3000);
+        let mut b = Block::new(
+            BlockId(0),
+            Role::Figure,
+            vec![Run::plain("Figure 1. A caption.")],
+        );
+        b.figure = Some(Figure {
+            asset: a,
+            alt: "x".into(),
+            width: 1.0,
+        });
+        d.push(s, b);
+        d.assign_ids();
+        let (r, _, _) = run(&d);
+        let img = r.pages[0].images[0];
+        let col = r.pages[0].frames[0].rect;
+        assert!((img.rect.w - col.w).abs() < 0.01);
+        assert!((img.rect.h / img.rect.w - 0.75).abs() < 0.01);
+        let cap = r.pages[0]
+            .runs
+            .iter()
+            .find(|g| g.shaped.text.starts_with("Fig"))
+            .unwrap();
+        assert!(cap.y > img.rect.bottom());
+    }
+
+    #[test]
+    fn page_break_starts_a_new_page_and_code_keeps_lines() {
+        let mut d = Document::new(setup("A5"), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        para(&mut d, s, "Before.");
+        d.push_block(s, Role::PageBreak, vec![]);
+        d.push_block(
+            s,
+            Role::Code,
+            vec![Run::plain("fn main() {\n    println!(\"hi\");\n}")],
+        );
+        let (r, _, _) = run(&d);
+        assert_eq!(r.pages.len(), 2);
+        let ys: Vec<f64> = r.pages[1].runs.iter().map(|g| g.y).collect();
+        let mut uniq = ys.clone();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 3, "three code lines");
+        // The indented line starts further right.
+        let x_of = |t: &str| {
+            r.pages[1]
+                .runs
+                .iter()
+                .find(|g| g.shaped.text.starts_with(t))
+                .unwrap()
+                .x
+        };
+        assert!(x_of("println") > x_of("fn") + 10.0);
+        assert!(!r.pages[1].rects.is_empty(), "code background");
+    }
+
+    #[test]
+    fn nested_lists_number_per_level() {
+        let mut d = Document::new(setup("A5"), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        let item = |lvl| Role::ListItem {
+            level: lvl,
+            ordered: true,
+        };
+        d.push_block(s, item(1), vec![Run::plain("one")]);
+        d.push_block(s, item(2), vec![Run::plain("sub")]);
+        d.push_block(s, item(2), vec![Run::plain("sub")]);
+        d.push_block(s, item(1), vec![Run::plain("two")]);
+        let (r, _, _) = run(&d);
+        let markers: Vec<&str> = r.pages[0]
+            .runs
+            .iter()
+            .map(|g| g.shaped.text.as_str())
+            .filter(|t| t.ends_with('.'))
+            .collect();
+        assert_eq!(markers, vec!["1.", "a.", "b.", "2."]);
+    }
+
+    #[test]
+    fn links_underlines_and_outline_are_recorded() {
+        let mut d = Document::new(setup("A5"), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        d.push_block(s, Role::Heading(1), vec![Run::plain("Title")]);
+        let mut link = Run::plain("example site");
+        link.link = Some("https://example.com".into());
+        let mut u = Run::plain(" underlined");
+        u.emphasis.underline = true;
+        d.push_block(s, Role::Paragraph, vec![Run::plain("See "), link, u]);
+        let (r, _, _) = run(&d);
+        assert_eq!(r.outline.len(), 1);
+        assert_eq!(r.outline[0].title, "Title");
+        assert_eq!(r.pages[0].links.len(), 1);
+        assert_eq!(r.pages[0].links[0].uri, "https://example.com");
+        assert!(
+            r.pages[0].links[0].rect.w > 20.0,
+            "one area across both words"
+        );
+        assert_eq!(r.pages[0].rects.len(), 1, "one merged underline");
+        let id = d.stories[0].blocks[1].id;
+        let (pg, area) = r.find_block(id).unwrap();
+        assert_eq!(r.block_at(pg, area.x + 1.0, area.y + 1.0), Some(id));
     }
 }

@@ -5,6 +5,7 @@ pub mod doc;
 pub mod edit;
 pub mod import;
 pub mod page;
+pub mod templates;
 pub mod units;
 
 pub use units::{parse_length, Pt, Unit};

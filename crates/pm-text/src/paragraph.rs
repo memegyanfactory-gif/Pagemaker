@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::compose::{break_lines, finish, Item, Params};
+use crate::compose::{break_lines, finish, Item, Params, FORCE_BREAK, NO_BREAK};
 use crate::font::{FontBook, FontId, Shaped};
 
 /// Horizontal alignment of a paragraph.
@@ -14,11 +14,40 @@ pub enum Align {
     Right,
 }
 
+/// Underline decoration flag for [`TextRun::deco`].
+pub const UNDERLINE: u8 = 1;
+/// Strike-through decoration flag for [`TextRun::deco`].
+pub const STRIKE: u8 = 2;
+
 /// A run of text in one font.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextRun {
     pub text: String,
     pub font: FontId,
+    /// Size relative to the paragraph size (superscript ~ 0.65).
+    pub scale: f64,
+    /// Baseline shift in ems of the paragraph size, positive = up.
+    pub rise: f64,
+    /// sRGB colour.
+    pub color: [u8; 3],
+    /// [`UNDERLINE`] | [`STRIKE`].
+    pub deco: u8,
+    /// Caller-defined tag copied to every fragment (link index, note id, ...); 0 = none.
+    pub tag: u32,
+}
+
+impl TextRun {
+    pub fn new(text: impl Into<String>, font: FontId) -> TextRun {
+        TextRun {
+            text: text.into(),
+            font,
+            scale: 1.0,
+            rise: 0.0,
+            color: [0x1a, 0x1a, 0x1a],
+            deco: 0,
+            tag: 0,
+        }
+    }
 }
 
 /// Everything the composer needs to set one paragraph.
@@ -42,6 +71,11 @@ pub struct Fragment {
     pub font: FontId,
     pub size: f64,
     pub shaped: Arc<Shaped>,
+    /// Baseline shift in points, positive = up.
+    pub rise: f64,
+    pub color: [u8; 3],
+    pub deco: u8,
+    pub tag: u32,
 }
 
 /// One composed line.
@@ -59,6 +93,26 @@ pub struct Line {
 struct Piece {
     font: FontId,
     shaped: Arc<Shaped>,
+    size: f64,
+    rise: f64,
+    color: [u8; 3],
+    deco: u8,
+    tag: u32,
+}
+
+impl Piece {
+    fn fragment(&self, x: f64) -> Fragment {
+        Fragment {
+            x,
+            font: self.font,
+            size: self.size,
+            shaped: self.shaped.clone(),
+            rise: self.rise,
+            color: self.color,
+            deco: self.deco,
+            tag: self.tag,
+        }
+    }
 }
 
 const MIN_WORD_FOR_HYPHENATION: usize = 5;
@@ -112,7 +166,6 @@ fn split_punct(word: &str) -> (&str, &str, &str) {
 }
 
 fn build_items(book: &FontBook, spec: &ParagraphSpec) -> Vec<Item<Piece>> {
-    let size = spec.size;
     let justify = spec.align == Align::Justify;
     let mut items: Vec<Item<Piece>> = Vec::new();
     if spec.first_line_indent != 0.0 {
@@ -126,90 +179,122 @@ fn build_items(book: &FontBook, spec: &ParagraphSpec) -> Vec<Item<Piece>> {
     let mut space_pending = false;
     for run in &spec.runs {
         let font = book.get(run.font);
+        let size = spec.size * run.scale;
         let space = font.to_pt(book.shape(run.font, " ").advance, size);
         let hyphen = book.shape(run.font, "-");
         let hyphen_w = font.to_pt(hyphen.advance, size);
         let pt = |s: &Shaped| font.to_pt(s.advance, size);
-        if run.text.starts_with(char::is_whitespace) {
+        let piece = |shaped: Arc<Shaped>| Piece {
+            font: run.font,
+            shaped,
+            size,
+            rise: run.rise * spec.size,
+            color: run.color,
+            deco: run.deco,
+            tag: run.tag,
+        };
+        if run.text.starts_with(char::is_whitespace) && !run.text.starts_with('\n') {
             space_pending = true;
         }
-        for word in run.text.split_whitespace() {
-            if space_pending && matches!(items.last(), Some(Item::Box { .. })) {
-                if justify {
-                    items.push(Item::Glue {
-                        width: space,
-                        stretch: space * 0.5,
-                        shrink: space * 0.33,
-                    });
-                } else {
-                    // Knuth's ragged-right trick: the stretch is only usable at a line end.
-                    let rag = size * 3.0;
-                    items.push(Item::Glue {
-                        width: 0.0,
-                        stretch: rag,
-                        shrink: 0.0,
-                    });
-                    items.push(Item::Penalty {
-                        width: 0.0,
-                        penalty: 0.0,
-                        flagged: false,
-                        content: None,
-                    });
-                    items.push(Item::Glue {
-                        width: space,
-                        stretch: -rag,
-                        shrink: 0.0,
+        for (seg_i, segment) in run.text.split('\n').enumerate() {
+            if seg_i > 0 {
+                // Forced line break (soft return / code line).
+                items.push(Item::Penalty {
+                    width: 0.0,
+                    penalty: NO_BREAK,
+                    flagged: false,
+                    content: None,
+                });
+                items.push(Item::Glue {
+                    width: 0.0,
+                    stretch: 1e9,
+                    shrink: 0.0,
+                });
+                items.push(Item::Penalty {
+                    width: 0.0,
+                    penalty: FORCE_BREAK,
+                    flagged: false,
+                    content: None,
+                });
+                space_pending = false;
+                // Keep leading indentation on the new line (code).
+                let lead = segment.chars().take_while(|c| *c == ' ').count();
+                if lead > 0 {
+                    items.push(Item::Box {
+                        width: space * lead as f64,
+                        content: piece(book.shape(run.font, "")),
                     });
                 }
             }
-            space_pending = true;
+            for word in segment.split_whitespace() {
+                if space_pending && matches!(items.last(), Some(Item::Box { .. })) {
+                    if justify {
+                        items.push(Item::Glue {
+                            width: space,
+                            stretch: space * 0.5,
+                            shrink: space * 0.33,
+                        });
+                    } else {
+                        // Knuth's ragged-right trick: the stretch is only usable at a line end.
+                        let rag = size * 3.0;
+                        items.push(Item::Glue {
+                            width: 0.0,
+                            stretch: rag,
+                            shrink: 0.0,
+                        });
+                        items.push(Item::Penalty {
+                            width: 0.0,
+                            penalty: 0.0,
+                            flagged: false,
+                            content: None,
+                        });
+                        items.push(Item::Glue {
+                            width: space,
+                            stretch: -rag,
+                            shrink: 0.0,
+                        });
+                    }
+                }
+                space_pending = true;
 
-            let (pre, core, post) = split_punct(word);
-            let sy = if spec.hyphenate {
-                syllables(core)
-            } else {
-                vec![core]
-            };
-            if sy.len() <= 1 {
-                let shaped = book.shape(run.font, word);
-                items.push(Item::Box {
-                    width: pt(&shaped),
-                    content: Piece {
-                        font: run.font,
-                        shaped,
-                    },
-                });
-                continue;
-            }
-            let last = sy.len() - 1;
-            for (k, syl) in sy.iter().enumerate() {
-                let text = match (k == 0, k == last) {
-                    (true, _) => format!("{pre}{syl}"),
-                    (_, true) => format!("{syl}{post}"),
-                    _ => (*syl).to_string(),
+                let (pre, core, post) = split_punct(word);
+                let sy = if spec.hyphenate {
+                    syllables(core)
+                } else {
+                    vec![core]
                 };
-                if k > 0 {
-                    items.push(Item::Penalty {
-                        width: hyphen_w,
-                        penalty: HYPHEN_PENALTY,
-                        flagged: true,
-                        content: Some(Piece {
-                            font: run.font,
-                            shaped: hyphen.clone(),
-                        }),
+                if sy.len() <= 1 {
+                    let shaped = book.shape(run.font, word);
+                    items.push(Item::Box {
+                        width: pt(&shaped),
+                        content: piece(shaped),
+                    });
+                    continue;
+                }
+                let last = sy.len() - 1;
+                for (k, syl) in sy.iter().enumerate() {
+                    let text = match (k == 0, k == last) {
+                        (true, _) => format!("{pre}{syl}"),
+                        (_, true) => format!("{syl}{post}"),
+                        _ => (*syl).to_string(),
+                    };
+                    if k > 0 {
+                        items.push(Item::Penalty {
+                            width: hyphen_w,
+                            penalty: HYPHEN_PENALTY,
+                            flagged: true,
+                            content: Some(piece(hyphen.clone())),
+                        });
+                    }
+                    let shaped = book.shape(run.font, &text);
+                    items.push(Item::Box {
+                        width: pt(&shaped),
+                        content: piece(shaped),
                     });
                 }
-                let shaped = book.shape(run.font, &text);
-                items.push(Item::Box {
-                    width: pt(&shaped),
-                    content: Piece {
-                        font: run.font,
-                        shaped,
-                    },
-                });
             }
+            space_pending = segment.ends_with(char::is_whitespace);
         }
-        space_pending = run.text.ends_with(char::is_whitespace);
     }
     finish(&mut items);
     items
@@ -244,12 +329,9 @@ pub fn compose(
         for it in &items[s..br.position] {
             match it {
                 Item::Box { width, content } => {
-                    frags.push(Fragment {
-                        x,
-                        font: content.font,
-                        size: spec.size,
-                        shaped: content.shaped.clone(),
-                    });
+                    if !content.shaped.glyphs.is_empty() {
+                        frags.push(content.fragment(x));
+                    }
                     x += width;
                 }
                 Item::Glue {
@@ -273,13 +355,8 @@ pub fn compose(
             content: Some(p), ..
         } = &items[br.position]
         {
-            frags.push(Fragment {
-                x,
-                font: p.font,
-                size: spec.size,
-                shaped: p.shaped.clone(),
-            });
-            x += book.get(p.font).to_pt(p.shaped.advance, spec.size);
+            frags.push(p.fragment(x));
+            x += book.get(p.font).to_pt(p.shaped.advance, p.size);
         }
         let target = measure(li);
         let shift = match spec.align {
@@ -302,6 +379,10 @@ pub fn compose(
                         font: m.font,
                         size: spec.size,
                         shaped,
+                        rise: 0.0,
+                        color: m.color,
+                        deco: 0,
+                        tag: 0,
                     },
                 );
             }
@@ -338,10 +419,7 @@ mod tests {
 
     fn spec(book_font: FontId, align: Align, hyphenate: bool) -> ParagraphSpec {
         ParagraphSpec {
-            runs: vec![TextRun {
-                text: TEXT.into(),
-                font: book_font,
-            }],
+            runs: vec![TextRun::new(TEXT, book_font)],
             size: 10.0,
             align,
             first_line_indent: 15.0,
@@ -420,10 +498,7 @@ mod tests {
         let mut s = spec(fam.regular, Align::Left, false);
         s.left_indent = 20.0;
         s.first_line_indent = 0.0;
-        s.marker = Some(TextRun {
-            text: "•".into(),
-            font: fam.regular,
-        });
+        s.marker = Some(TextRun::new("•", fam.regular));
         let lines = compose(&b, &s, &|_| 200.0);
         let first = &lines[0].fragments;
         assert_eq!(first[0].shaped.text, "•");

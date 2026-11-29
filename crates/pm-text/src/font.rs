@@ -244,19 +244,69 @@ impl Family {
     }
 }
 
+fn load_asset(file: &str) -> Result<Font, FontError> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/fonts")
+        .join(file);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        // Installed builds keep fonts next to the executable.
+        Err(_) => std::env::current_exe()
+            .ok()
+            .and_then(|e| e.parent().map(|d| d.join("fonts").join(file)))
+            .and_then(|p| std::fs::read(p).ok())
+            .ok_or_else(|| FontError(format!("{}: not found", path.display())))?,
+    };
+    Font::from_bytes(file.trim_end_matches(".ttf"), bytes)
+}
+
+fn load_family(
+    book: &mut FontBook,
+    regular: &str,
+    italic: &str,
+    bold: &str,
+) -> Result<Family, FontError> {
+    Ok(Family {
+        regular: book.add(load_asset(regular)?),
+        italic: book.add(load_asset(italic)?),
+        bold: book.add(load_asset(bold)?),
+    })
+}
+
 /// Load the bundled Source Serif 4 family from `assets/fonts` in the repository.
 pub fn load_bundled_serif(book: &mut FontBook) -> Result<Family, FontError> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts");
-    let load = |file: &str| -> Result<Font, FontError> {
-        let path = dir.join(file);
-        let bytes =
-            std::fs::read(&path).map_err(|e| FontError(format!("{}: {e}", path.display())))?;
-        Font::from_bytes(file.trim_end_matches(".ttf"), bytes)
-    };
-    Ok(Family {
-        regular: book.add(load("source-serif-4-400-normal.ttf")?),
-        italic: book.add(load("source-serif-4-400-italic.ttf")?),
-        bold: book.add(load("source-serif-4-600-normal.ttf")?),
+    load_family(
+        book,
+        "source-serif-4-400-normal.ttf",
+        "source-serif-4-400-italic.ttf",
+        "source-serif-4-600-normal.ttf",
+    )
+}
+
+/// The three bundled families: serif (body), sans (headings, reports), mono (code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Faces {
+    pub serif: Family,
+    pub sans: Family,
+    pub mono: Family,
+}
+
+/// Load every bundled family (TYPO-01: open-licence default set).
+pub fn load_bundled(book: &mut FontBook) -> Result<Faces, FontError> {
+    Ok(Faces {
+        serif: load_bundled_serif(book)?,
+        sans: load_family(
+            book,
+            "inter-400-normal.ttf",
+            "inter-400-italic.ttf",
+            "inter-600-normal.ttf",
+        )?,
+        mono: load_family(
+            book,
+            "jetbrains-mono-400-normal.ttf",
+            "jetbrains-mono-400-italic.ttf",
+            "jetbrains-mono-700-normal.ttf",
+        )?,
     })
 }
 
