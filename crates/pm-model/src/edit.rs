@@ -1,0 +1,326 @@
+//! Command-based editing (architecture §3.4, UI-10, AI-01).
+//!
+//! Every change to a document is a [`Command`]. Applying a command returns its
+//! inverse, so undo/redo is exact and unlimited. The UI, the undo stack and the
+//! AI assistant all go through the same commands.
+
+use serde::{Deserialize, Serialize};
+
+use crate::doc::{Block, BlockId, Document, Meta, Role, Run, StoryId, StyleSheet};
+use crate::page::PageSetup;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Command {
+    SetRole {
+        block: BlockId,
+        role: Role,
+    },
+    SetRuns {
+        block: BlockId,
+        runs: Vec<Run>,
+    },
+    /// Apply a named paragraph style to a block (`None` = role default).
+    SetBlockStyle {
+        block: BlockId,
+        style: Option<String>,
+    },
+    /// Replace a block wholesale (same ID).
+    ReplaceBlock {
+        block: Box<Block>,
+    },
+    /// Insert a block into a story at an index (clamped to the story length).
+    Insert {
+        story: StoryId,
+        index: usize,
+        block: Box<Block>,
+    },
+    Delete {
+        block: BlockId,
+    },
+    /// Move a block to a new index within its story.
+    Move {
+        block: BlockId,
+        to: usize,
+    },
+    SetSetup(Box<PageSetup>),
+    SetStyles(Box<StyleSheet>),
+    SetMeta(Box<Meta>),
+    /// Several commands applied as one undo step.
+    Batch(Vec<Command>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditError(pub String);
+
+impl std::fmt::Display for EditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EditError {}
+
+fn locate(doc: &Document, id: BlockId) -> Result<(usize, usize), EditError> {
+    for (si, s) in doc.stories.iter().enumerate() {
+        if let Some(bi) = s.blocks.iter().position(|b| b.id == id) {
+            return Ok((si, bi));
+        }
+    }
+    Err(EditError(format!("no block with id {}", id.0)))
+}
+
+impl Command {
+    /// Apply to `doc` and return the inverse command. On error the document is
+    /// unchanged (a failing batch rolls back the commands it already applied).
+    pub fn apply(self, doc: &mut Document) -> Result<Command, EditError> {
+        Ok(match self {
+            Command::SetRole { block, role } => {
+                let (si, bi) = locate(doc, block)?;
+                let b = &mut doc.stories[si].blocks[bi];
+                let old = std::mem::replace(&mut b.role, role);
+                Command::SetRole { block, role: old }
+            }
+            Command::SetRuns { block, runs } => {
+                let (si, bi) = locate(doc, block)?;
+                let b = &mut doc.stories[si].blocks[bi];
+                let old = std::mem::replace(&mut b.runs, runs);
+                Command::SetRuns { block, runs: old }
+            }
+            Command::SetBlockStyle { block, style } => {
+                let (si, bi) = locate(doc, block)?;
+                let b = &mut doc.stories[si].blocks[bi];
+                let old = std::mem::replace(&mut b.style, style);
+                Command::SetBlockStyle { block, style: old }
+            }
+            Command::ReplaceBlock { block } => {
+                let (si, bi) = locate(doc, block.id)?;
+                let old = std::mem::replace(&mut doc.stories[si].blocks[bi], *block);
+                Command::ReplaceBlock {
+                    block: Box::new(old),
+                }
+            }
+            Command::Insert {
+                story,
+                index,
+                mut block,
+            } => {
+                if block.id.0 == 0 {
+                    block.id = BlockId(doc.fresh());
+                } else if locate(doc, block.id).is_ok() {
+                    return Err(EditError(format!("block {} already exists", block.id.0)));
+                }
+                let id = block.id;
+                let s = doc
+                    .stories
+                    .iter_mut()
+                    .find(|s| s.id == story)
+                    .ok_or_else(|| EditError(format!("no story with id {}", story.0)))?;
+                let index = index.min(s.blocks.len());
+                s.blocks.insert(index, *block);
+                Command::Delete { block: id }
+            }
+            Command::Delete { block } => {
+                let (si, bi) = locate(doc, block)?;
+                let story = doc.stories[si].id;
+                let old = doc.stories[si].blocks.remove(bi);
+                Command::Insert {
+                    story,
+                    index: bi,
+                    block: Box::new(old),
+                }
+            }
+            Command::Move { block, to } => {
+                let (si, bi) = locate(doc, block)?;
+                let blocks = &mut doc.stories[si].blocks;
+                let b = blocks.remove(bi);
+                let to = to.min(blocks.len());
+                blocks.insert(to, b);
+                Command::Move { block, to: bi }
+            }
+            Command::SetSetup(setup) => {
+                Command::SetSetup(Box::new(std::mem::replace(&mut doc.setup, *setup)))
+            }
+            Command::SetStyles(styles) => {
+                Command::SetStyles(Box::new(std::mem::replace(&mut doc.styles, *styles)))
+            }
+            Command::SetMeta(meta) => {
+                Command::SetMeta(Box::new(std::mem::replace(&mut doc.meta, *meta)))
+            }
+            Command::Batch(cmds) => {
+                let mut inverses = Vec::with_capacity(cmds.len());
+                for c in cmds {
+                    match c.apply(doc) {
+                        Ok(inv) => inverses.push(inv),
+                        Err(e) => {
+                            for inv in inverses.into_iter().rev() {
+                                let _ = inv.apply(doc);
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                inverses.reverse();
+                Command::Batch(inverses)
+            }
+        })
+    }
+}
+
+/// One entry in the history panel.
+#[derive(Debug, Clone)]
+pub struct Step {
+    pub label: String,
+    inverse: Command,
+}
+
+/// Unlimited undo/redo (UI-10).
+#[derive(Debug, Clone, Default)]
+pub struct History {
+    undo: Vec<Step>,
+    redo: Vec<(String, Command)>,
+}
+
+impl History {
+    /// Apply a command as one undo step labelled `label`.
+    pub fn apply(
+        &mut self,
+        doc: &mut Document,
+        label: impl Into<String>,
+        cmd: Command,
+    ) -> Result<(), EditError> {
+        let inverse = cmd.apply(doc)?;
+        self.undo.push(Step {
+            label: label.into(),
+            inverse,
+        });
+        self.redo.clear();
+        Ok(())
+    }
+
+    pub fn undo(&mut self, doc: &mut Document) -> Option<String> {
+        let step = self.undo.pop()?;
+        match step.inverse.apply(doc) {
+            Ok(redo) => {
+                self.redo.push((step.label.clone(), redo));
+                Some(step.label)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn redo(&mut self, doc: &mut Document) -> Option<String> {
+        let (label, cmd) = self.redo.pop()?;
+        match cmd.apply(doc) {
+            Ok(inverse) => {
+                self.undo.push(Step {
+                    label: label.clone(),
+                    inverse,
+                });
+                Some(label)
+            }
+            Err(_) => None,
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// Labels of the undo steps, oldest first.
+    pub fn labels(&self) -> impl Iterator<Item = &str> {
+        self.undo.iter().map(|s| s.label.as_str())
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doc::{Document, Run, StyleSheet};
+    use crate::page::{find_preset, PageSetup};
+    use crate::units::Pt;
+
+    fn doc() -> (Document, StoryId, BlockId, BlockId) {
+        let mut d = Document::new(
+            PageSetup::for_preset(&find_preset("A5").unwrap()),
+            StyleSheet::book(Pt(10.0)),
+        );
+        let s = d.add_story();
+        let a = d.push_block(s, Role::Paragraph, vec![Run::plain("a")]);
+        let b = d.push_block(s, Role::Paragraph, vec![Run::plain("b")]);
+        (d, s, a, b)
+    }
+
+    #[test]
+    fn undo_redo_restores_exactly() {
+        let (mut d, s, a, b) = doc();
+        let orig = d.clone();
+        let mut h = History::default();
+        h.apply(
+            &mut d,
+            "Make heading",
+            Command::SetRole {
+                block: a,
+                role: Role::Heading(1),
+            },
+        )
+        .unwrap();
+        h.apply(&mut d, "Delete", Command::Delete { block: b })
+            .unwrap();
+        h.apply(
+            &mut d,
+            "Insert",
+            Command::Insert {
+                story: s,
+                index: 0,
+                block: Box::new(Block::new(
+                    BlockId(0),
+                    Role::Paragraph,
+                    vec![Run::plain("z")],
+                )),
+            },
+        )
+        .unwrap();
+        assert_eq!(d.stories[0].blocks.len(), 2);
+        let after = d.clone();
+        while h.undo(&mut d).is_some() {}
+        assert_eq!(d, orig.clone_with_next_id(&d));
+        while h.redo(&mut d).is_some() {}
+        assert_eq!(d.stories, after.stories);
+    }
+
+    #[test]
+    fn failing_batch_rolls_back() {
+        let (mut d, _, a, _) = doc();
+        let orig = d.clone();
+        let r = Command::Batch(vec![
+            Command::SetRole {
+                block: a,
+                role: Role::Heading(2),
+            },
+            Command::Delete {
+                block: BlockId(999),
+            },
+        ])
+        .apply(&mut d);
+        assert!(r.is_err());
+        assert_eq!(d, orig);
+    }
+
+    impl Document {
+        /// Test helper: compare ignoring the ID counter (inserting consumes IDs).
+        fn clone_with_next_id(&self, other: &Document) -> Document {
+            let mut c = self.clone();
+            c.sync_next_id(other);
+            c
+        }
+    }
+}

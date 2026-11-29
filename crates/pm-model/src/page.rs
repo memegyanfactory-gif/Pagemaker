@@ -3,21 +3,21 @@
 use crate::units::{Pt, Unit};
 
 /// Natural orientation of a size as defined (not the user's current choice).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Shape {
     Portrait,
     Landscape,
     Square,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Orientation {
     Portrait,
     Landscape,
 }
 
 /// A page-size preset, stored in its defining unit so conversions stay exact.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct Preset {
     pub group: String,
     pub name: String,
@@ -56,7 +56,7 @@ fn shape_of(w: f64, h: f64) -> Shape {
 
 const PRESETS_TSV: &str = include_str!("../data/page-presets.tsv");
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PresetParseError {
     pub line: usize,
     pub message: String,
@@ -121,7 +121,7 @@ pub fn find_preset(name: &str) -> Option<Preset> {
 }
 
 /// Trim size in points, already oriented.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq)]
 pub struct PageSize {
     pub width: Pt,
     pub height: Pt,
@@ -161,7 +161,7 @@ impl PageSize {
 }
 
 /// Four-sided inset. For facing pages `left` is the inside and `right` the outside.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Default)]
 pub struct Insets {
     pub top: Pt,
     pub bottom: Pt,
@@ -181,14 +181,14 @@ impl Insets {
 }
 
 /// Which edge pages are bound on (PAGE-05, D8).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Binding {
     Left,
     Right,
 }
 
 /// Document-level page setup.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct PageSetup {
     pub size: PageSize,
     pub facing_pages: bool,

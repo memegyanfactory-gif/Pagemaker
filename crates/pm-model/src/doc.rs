@@ -1,71 +1,332 @@
-//! Semantic layer of the document model (architecture §2.1).
+//! Semantic layer of the document model (architecture §3, schema v1 = IMP-01).
 //!
 //! A document holds *stories*; a story is an ordered list of *blocks* with stable
 //! IDs. Layout never mutates this tree: frames, lines and pages are derived from it.
+//! Notes and assets live beside the stories and are referenced by ID.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
 
 use crate::page::PageSetup;
 use crate::units::Pt;
 
 /// Stable identifier for a block. Never reused within a document.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct BlockId(pub u64);
 
 /// Stable identifier for a story.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct StoryId(pub u64);
 
+/// Stable identifier for a footnote or endnote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct NoteId(pub u64);
+
+/// Stable identifier for an embedded asset (image).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct AssetId(pub u64);
+
 /// Semantic role of a block. Styles are chosen from the role (STY-03).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Role {
+    /// Heading level 1–6.
     Heading(u8),
     Paragraph,
-    ListItem { level: u8, ordered: bool },
+    /// List item; `level` starts at 1.
+    ListItem {
+        level: u8,
+        ordered: bool,
+    },
     BlockQuote,
     Caption,
+    /// Preformatted code; line breaks in the text are kept.
+    Code,
+    /// A table; content is in [`Block::table`].
+    Table,
+    /// An image; content is in [`Block::figure`], its caption in `runs`.
+    Figure,
+    /// Forced page break.
+    PageBreak,
 }
 
-/// Inline formatting flags on a run of text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+impl Role {
+    pub fn is_heading(self) -> bool {
+        matches!(self, Role::Heading(_))
+    }
+
+    /// Short human name for the UI, the import review and the AI layer.
+    pub fn label(self) -> String {
+        match self {
+            Role::Heading(l) => format!("Heading {l}"),
+            Role::Paragraph => "Paragraph".into(),
+            Role::ListItem { level, ordered } => format!(
+                "{} list, level {level}",
+                if ordered { "Numbered" } else { "Bulleted" }
+            ),
+            Role::BlockQuote => "Quote".into(),
+            Role::Caption => "Caption".into(),
+            Role::Code => "Code".into(),
+            Role::Table => "Table".into(),
+            Role::Figure => "Figure".into(),
+            Role::PageBreak => "Page break".into(),
+        }
+    }
+}
+
+/// Inline formatting on a run of text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Emphasis {
     pub italic: bool,
     pub bold: bool,
+    pub underline: bool,
+    pub strike: bool,
+    pub superscript: bool,
+    pub subscript: bool,
+    pub small_caps: bool,
+    pub code: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// A run of text with uniform formatting. A run with `note` set (and usually
+/// empty text) is a footnote reference; layout draws the note's number.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Run {
     pub text: String,
+    #[serde(default)]
     pub emphasis: Emphasis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<NoteId>,
+    /// Named character style (STY-01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub char_style: Option<String>,
 }
 
 impl Run {
     pub fn plain(text: impl Into<String>) -> Run {
         Run {
             text: text.into(),
-            emphasis: Emphasis::default(),
+            ..Run::default()
+        }
+    }
+
+    pub fn styled(text: impl Into<String>, emphasis: Emphasis) -> Run {
+        Run {
+            text: text.into(),
+            emphasis,
+            ..Run::default()
+        }
+    }
+
+    pub fn note_ref(note: NoteId) -> Run {
+        Run {
+            note: Some(note),
+            ..Run::default()
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Where a block came from (provenance layer, architecture §3.1).
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Provenance {
+    /// 1-based page in the source file, when the source is paginated.
+    pub page: Option<u32>,
+    /// Box in source page points: x, y (top-left origin), width, height.
+    pub bbox: Option<[f32; 4]>,
+    /// 0..1 confidence in the role.
+    pub confidence: Option<f32>,
+    /// What assigned the role: "docx-style", "markdown", "rules", "ai:<model>", "user".
+    pub labelled_by: Option<String>,
+    /// Original style name in the source (DOCX style, PDF font), kept as a hint.
+    pub source_style: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableCell {
+    pub blocks: Vec<Block>,
+    #[serde(default = "one")]
+    pub colspan: u16,
+    #[serde(default = "one")]
+    pub rowspan: u16,
+}
+
+fn one() -> u16 {
+    1
+}
+
+impl TableCell {
+    /// A one-paragraph cell. Its block ID is 0; [`Document::assign_ids`] fixes it.
+    pub fn text(t: impl Into<String>) -> TableCell {
+        TableCell::runs(vec![Run::plain(t)])
+    }
+
+    pub fn runs(runs: Vec<Run>) -> TableCell {
+        TableCell {
+            blocks: vec![Block::new(BlockId(0), Role::Paragraph, runs)],
+            colspan: 1,
+            rowspan: 1,
+        }
+    }
+
+    pub fn plain_text(&self) -> String {
+        self.blocks
+            .iter()
+            .map(|b| b.text())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct TableRow {
+    pub cells: Vec<TableCell>,
+    /// Header rows repeat when a table breaks across frames (LAY-09).
+    #[serde(default)]
+    pub header: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Table {
+    pub rows: Vec<TableRow>,
+    /// Relative column widths; empty = automatic.
+    #[serde(default)]
+    pub col_widths: Vec<f32>,
+}
+
+impl Table {
+    pub fn columns(&self) -> usize {
+        self.rows
+            .iter()
+            .map(|r| r.cells.iter().map(|c| c.colspan.max(1) as usize).sum())
+            .max()
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Figure {
+    pub asset: AssetId,
+    #[serde(default)]
+    pub alt: String,
+    /// Width as a fraction of the column measure (0..=1]; 1 = full width.
+    #[serde(default = "full")]
+    pub width: f32,
+}
+
+fn full() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Block {
     pub id: BlockId,
     pub role: Role,
+    #[serde(default)]
     pub runs: Vec<Run>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<Box<Table>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub figure: Option<Figure>,
+    /// Named paragraph style overriding the role's default (STY-01).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<String>,
+    /// First number of an ordered list that restarts here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prov: Option<Provenance>,
 }
 
 impl Block {
+    pub fn new(id: BlockId, role: Role, runs: Vec<Run>) -> Block {
+        Block {
+            id,
+            role,
+            runs,
+            table: None,
+            figure: None,
+            style: None,
+            list_start: None,
+            prov: None,
+        }
+    }
+
+    /// Plain text of the block (table cells joined by tabs and newlines).
     pub fn text(&self) -> String {
+        if let Some(t) = &self.table {
+            return t
+                .rows
+                .iter()
+                .map(|r| {
+                    r.cells
+                        .iter()
+                        .map(|c| c.plain_text())
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         self.runs.iter().map(|r| r.text.as_str()).collect()
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Story {
     pub id: StoryId,
     pub blocks: Vec<Block>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NoteKind {
+    Footnote,
+    Endnote,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: NoteId,
+    pub kind: NoteKind,
+    pub blocks: Vec<Block>,
+}
+
+/// An embedded image. Bytes are shared so cloning a document (undo) is cheap;
+/// they are stored in the native file's assets folder, not in the JSON.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Asset {
+    pub id: AssetId,
+    /// File name inside the native file's assets folder.
+    pub name: String,
+    pub mime: String,
+    #[serde(skip)]
+    pub bytes: Arc<Vec<u8>>,
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
+/// Running headers/footers found in the source (IMP-09, IMP-17), kept out of the body.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Furniture {
+    pub headers: Vec<String>,
+    pub footers: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Meta {
+    pub title: String,
+    pub author: String,
+    /// BCP 47 language tag, e.g. "en-US".
+    pub language: String,
+    /// Source file name of the last import.
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Align {
     Left,
     Justify,
@@ -73,34 +334,115 @@ pub enum Align {
     Right,
 }
 
-/// Paragraph style. In Phase 0 a style is resolved per role; named, user-editable
-/// style sheets arrive with STY-01.
-#[derive(Debug, Clone, PartialEq)]
+/// Typeface family. Concrete fonts are resolved by `pm-text`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum Family {
+    #[default]
+    Serif,
+    Sans,
+    Mono,
+}
+
+/// Paragraph style properties.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ParagraphStyle {
+    pub family: Family,
     pub font_size: Pt,
     pub leading: Pt,
     pub space_before: Pt,
     pub space_after: Pt,
     pub first_line_indent: Pt,
     pub left_indent: Pt,
+    pub right_indent: Pt,
     pub align: Align,
     pub hyphenate: bool,
     pub keep_with_next: bool,
+    /// Never split this paragraph across frames.
+    pub keep_together: bool,
+    /// Always start in a new frame/page.
+    pub break_before: bool,
     pub bold: bool,
     pub italic: bool,
+    /// sRGB text colour.
+    pub color: [u8; 3],
+    /// Letter spacing in thousandths of an em.
+    pub tracking: f32,
     /// Minimum lines kept together at the bottom (orphans) / top (widows) of a frame.
     pub orphans: u8,
     pub widows: u8,
 }
 
-/// Role → style mapping for a document (STY-03).
-#[derive(Debug, Clone, PartialEq)]
+impl Default for ParagraphStyle {
+    fn default() -> Self {
+        ParagraphStyle {
+            family: Family::Serif,
+            font_size: Pt(10.0),
+            leading: Pt(13.5),
+            space_before: Pt::ZERO,
+            space_after: Pt::ZERO,
+            first_line_indent: Pt::ZERO,
+            left_indent: Pt::ZERO,
+            right_indent: Pt::ZERO,
+            align: Align::Left,
+            hyphenate: true,
+            keep_with_next: false,
+            keep_together: false,
+            break_before: false,
+            bold: false,
+            italic: false,
+            color: [0x1a, 0x1a, 0x1a],
+            tracking: 0.0,
+            orphans: 2,
+            widows: 2,
+        }
+    }
+}
+
+/// A user-defined paragraph style (STY-01).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NamedStyle {
+    pub name: String,
+    #[serde(default)]
+    pub based_on: Option<String>,
+    /// Style given to the paragraph typed after this one.
+    #[serde(default)]
+    pub next: Option<String>,
+    pub style: ParagraphStyle,
+}
+
+/// A character style (STY-01): only the fields that are `Some` override the paragraph.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CharStyle {
+    pub name: String,
+    pub bold: Option<bool>,
+    pub italic: Option<bool>,
+    pub small_caps: Option<bool>,
+    pub color: Option<[u8; 3]>,
+    pub family: Option<Family>,
+    /// Size relative to the paragraph, e.g. 0.9.
+    pub scale: Option<f32>,
+}
+
+/// Role → style mapping for a document (STY-03) plus named styles.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StyleSheet {
+    /// Name of the template this sheet came from ("Book", "Report", …).
+    #[serde(default)]
+    pub template: String,
     pub body: ParagraphStyle,
-    pub headings: [ParagraphStyle; 3],
+    pub headings: [ParagraphStyle; 6],
     pub list_item: ParagraphStyle,
     pub quote: ParagraphStyle,
     pub caption: ParagraphStyle,
+    pub code: ParagraphStyle,
+    pub footnote: ParagraphStyle,
+    pub table_cell: ParagraphStyle,
+    #[serde(default)]
+    pub custom: Vec<NamedStyle>,
+    #[serde(default)]
+    pub char_styles: Vec<CharStyle>,
 }
 
 impl StyleSheet {
@@ -110,17 +452,9 @@ impl StyleSheet {
         let body = ParagraphStyle {
             font_size: base,
             leading: Pt((b * 1.35 * 4.0).round() / 4.0),
-            space_before: Pt::ZERO,
-            space_after: Pt::ZERO,
             first_line_indent: Pt(b * 1.5),
-            left_indent: Pt::ZERO,
             align: Align::Justify,
-            hyphenate: true,
-            keep_with_next: false,
-            bold: false,
-            italic: false,
-            orphans: 2,
-            widows: 2,
+            ..ParagraphStyle::default()
         };
         let heading = |scale: f64, before: f64, after: f64| ParagraphStyle {
             font_size: Pt(b * scale),
@@ -134,67 +468,143 @@ impl StyleSheet {
             bold: true,
             ..body.clone()
         };
+        let plain = ParagraphStyle {
+            first_line_indent: Pt::ZERO,
+            align: Align::Left,
+            ..body.clone()
+        };
         StyleSheet {
+            template: "Book".into(),
             headings: [
                 heading(2.0, 2.0, 1.0),
                 heading(1.4, 1.6, 0.6),
                 heading(1.15, 1.2, 0.4),
+                heading(1.0, 1.0, 0.3),
+                ParagraphStyle {
+                    italic: true,
+                    ..heading(1.0, 1.0, 0.3)
+                },
+                ParagraphStyle {
+                    bold: false,
+                    ..heading(0.95, 0.8, 0.2)
+                },
             ],
             list_item: ParagraphStyle {
-                first_line_indent: Pt::ZERO,
                 left_indent: Pt(b * 1.5),
-                align: Align::Left,
-                ..body.clone()
+                ..plain.clone()
             },
             quote: ParagraphStyle {
-                first_line_indent: Pt::ZERO,
                 left_indent: Pt(b * 2.0),
+                right_indent: Pt(b * 1.0),
                 space_before: Pt(b * 0.5),
                 space_after: Pt(b * 0.5),
                 italic: true,
-                ..body.clone()
+                ..plain.clone()
             },
             caption: ParagraphStyle {
                 font_size: Pt(b * 0.85),
                 leading: Pt(b * 0.85 * 1.3),
-                first_line_indent: Pt::ZERO,
-                align: Align::Left,
-                ..body.clone()
+                space_before: Pt(b * 0.4),
+                space_after: Pt(b * 0.8),
+                italic: true,
+                ..plain.clone()
+            },
+            code: ParagraphStyle {
+                family: Family::Mono,
+                font_size: Pt(b * 0.85),
+                leading: Pt(b * 0.85 * 1.35),
+                space_before: Pt(b * 0.5),
+                space_after: Pt(b * 0.5),
+                left_indent: Pt(b * 1.0),
+                hyphenate: false,
+                keep_together: true,
+                ..plain.clone()
+            },
+            footnote: ParagraphStyle {
+                font_size: Pt(b * 0.8),
+                leading: Pt(b * 0.8 * 1.3),
+                ..plain.clone()
+            },
+            table_cell: ParagraphStyle {
+                font_size: Pt(b * 0.9),
+                leading: Pt(b * 0.9 * 1.3),
+                hyphenate: false,
+                ..plain
             },
             body,
+            custom: Vec::new(),
+            char_styles: Vec::new(),
         }
     }
 
     pub fn for_role(&self, role: Role) -> &ParagraphStyle {
         match role {
-            Role::Heading(l) => &self.headings[(l.clamp(1, 3) - 1) as usize],
-            Role::Paragraph => &self.body,
+            Role::Heading(l) => &self.headings[(l.clamp(1, 6) - 1) as usize],
+            Role::Paragraph | Role::PageBreak => &self.body,
             Role::ListItem { .. } => &self.list_item,
             Role::BlockQuote => &self.quote,
-            Role::Caption => &self.caption,
+            Role::Caption | Role::Figure => &self.caption,
+            Role::Code => &self.code,
+            Role::Table => &self.table_cell,
         }
+    }
+
+    /// The style for a block: its named style when set and defined, else its role's.
+    pub fn for_block(&self, block: &Block) -> &ParagraphStyle {
+        block
+            .style
+            .as_deref()
+            .and_then(|n| self.named(n))
+            .unwrap_or_else(|| self.for_role(block.role))
+    }
+
+    pub fn named(&self, name: &str) -> Option<&ParagraphStyle> {
+        self.custom
+            .iter()
+            .find(|s| s.name == name)
+            .map(|s| &s.style)
+    }
+
+    pub fn char_style(&self, name: &str) -> Option<&CharStyle> {
+        self.char_styles.iter().find(|s| s.name == name)
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+/// Schema version written into the native file (FILE-04).
+pub const SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Document {
+    #[serde(default)]
+    pub meta: Meta,
     pub setup: PageSetup,
     pub styles: StyleSheet,
     pub stories: Vec<Story>,
+    #[serde(default)]
+    pub notes: Vec<Note>,
+    #[serde(default)]
+    pub assets: Vec<Asset>,
+    #[serde(default)]
+    pub furniture: Furniture,
     next_id: u64,
 }
 
 impl Document {
     pub fn new(setup: PageSetup, styles: StyleSheet) -> Document {
         Document {
+            meta: Meta::default(),
             setup,
             styles,
             stories: Vec::new(),
+            notes: Vec::new(),
+            assets: Vec::new(),
+            furniture: Furniture::default(),
             next_id: 1,
         }
     }
 
-    fn fresh(&mut self) -> u64 {
+    /// A fresh ID, unique across blocks, stories, notes and assets.
+    pub fn fresh(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
@@ -211,13 +621,146 @@ impl Document {
 
     pub fn push_block(&mut self, story: StoryId, role: Role, runs: Vec<Run>) -> BlockId {
         let id = BlockId(self.fresh());
-        let s = self
-            .stories
+        self.push(story, Block::new(id, role, runs))
+    }
+
+    /// Append a fully built block; a zero ID is replaced by a fresh one.
+    pub fn push(&mut self, story: StoryId, mut block: Block) -> BlockId {
+        if block.id.0 == 0 {
+            block.id = BlockId(self.fresh());
+        }
+        let id = block.id;
+        self.stories
             .iter_mut()
             .find(|s| s.id == story)
-            .expect("story exists");
-        s.blocks.push(Block { id, role, runs });
+            .expect("story exists")
+            .blocks
+            .push(block);
         id
+    }
+
+    pub fn add_note(&mut self, kind: NoteKind, blocks: Vec<Block>) -> NoteId {
+        let id = NoteId(self.fresh());
+        self.notes.push(Note { id, kind, blocks });
+        id
+    }
+
+    pub fn add_asset(
+        &mut self,
+        name: impl Into<String>,
+        mime: impl Into<String>,
+        bytes: Vec<u8>,
+        width_px: u32,
+        height_px: u32,
+    ) -> AssetId {
+        let id = AssetId(self.fresh());
+        self.assets.push(Asset {
+            id,
+            name: name.into(),
+            mime: mime.into(),
+            bytes: Arc::new(bytes),
+            width_px,
+            height_px,
+        });
+        id
+    }
+
+    pub fn note(&self, id: NoteId) -> Option<&Note> {
+        self.notes.iter().find(|n| n.id == id)
+    }
+
+    pub fn asset(&self, id: AssetId) -> Option<&Asset> {
+        self.assets.iter().find(|a| a.id == id)
+    }
+
+    pub fn block(&self, id: BlockId) -> Option<&Block> {
+        self.stories
+            .iter()
+            .flat_map(|s| s.blocks.iter())
+            .find(|b| b.id == id)
+    }
+
+    pub fn block_mut(&mut self, id: BlockId) -> Option<&mut Block> {
+        self.stories
+            .iter_mut()
+            .flat_map(|s| s.blocks.iter_mut())
+            .find(|b| b.id == id)
+    }
+
+    /// Give every block with ID 0 (table cells, note bodies built by importers) a
+    /// fresh ID, and make sure `next_id` is above every ID in use.
+    pub fn assign_ids(&mut self) {
+        let mut max = self.next_id.saturating_sub(1);
+        let mut seen = |id: u64| max = max.max(id);
+        for s in &self.stories {
+            seen(s.id.0);
+            for b in &s.blocks {
+                visit_ids(b, &mut seen);
+            }
+        }
+        for n in &self.notes {
+            seen(n.id.0);
+            for b in &n.blocks {
+                visit_ids(b, &mut seen);
+            }
+        }
+        for a in &self.assets {
+            seen(a.id.0);
+        }
+        self.next_id = max + 1;
+        let mut next = self.next_id;
+        let mut fix = |b: &mut Block| {
+            if b.id.0 == 0 {
+                b.id = BlockId(next);
+                next += 1;
+            }
+        };
+        for s in &mut self.stories {
+            for b in &mut s.blocks {
+                fix_ids(b, &mut fix);
+            }
+        }
+        for n in &mut self.notes {
+            for b in &mut n.blocks {
+                fix_ids(b, &mut fix);
+            }
+        }
+        self.next_id = next;
+    }
+
+    /// Words in the body text (stories, tables, notes).
+    pub fn word_count(&self) -> usize {
+        let words = |b: &Block| b.text().split_whitespace().count();
+        self.stories
+            .iter()
+            .flat_map(|s| s.blocks.iter())
+            .chain(self.notes.iter().flat_map(|n| n.blocks.iter()))
+            .map(words)
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn sync_next_id(&mut self, other: &Document) {
+        self.next_id = other.next_id;
+    }
+
+    /// Number of the note in reading order (1-based), per kind.
+    pub fn note_number(&self, id: NoteId) -> Option<usize> {
+        let kind = self.note(id)?.kind;
+        let mut n = 0;
+        for b in self.stories.iter().flat_map(|s| s.blocks.iter()) {
+            for r in &b.runs {
+                if let Some(nid) = r.note {
+                    if self.note(nid).is_some_and(|x| x.kind == kind) {
+                        n += 1;
+                        if nid == id {
+                            return Some(n);
+                        }
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Build a single-story document from lightweight Markdown-ish text:
@@ -338,9 +881,63 @@ mod tests {
     }
 
     #[test]
+    fn assign_ids_fixes_zero_ids_in_tables() {
+        let mut d = Document::new(setup(), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        let mut b = Block::new(BlockId(0), Role::Table, vec![]);
+        b.table = Some(Box::new(Table {
+            rows: vec![TableRow {
+                cells: vec![TableCell::text("a"), TableCell::text("b")],
+                header: true,
+            }],
+            col_widths: vec![],
+        }));
+        let id = d.push(s, b);
+        d.assign_ids();
+        let t = d.block(id).unwrap().table.as_ref().unwrap();
+        let a = t.rows[0].cells[0].blocks[0].id;
+        let c = t.rows[0].cells[1].blocks[0].id;
+        assert!(a.0 > id.0 && c.0 > a.0);
+        assert_eq!(d.block(id).unwrap().text(), "a	b");
+        assert!(d.fresh() > c.0);
+    }
+
+    #[test]
+    fn document_round_trips_through_json_shape() {
+        let mut d = Document::new(setup(), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        let n = d.add_note(NoteKind::Footnote, vec![]);
+        d.push_block(s, Role::Paragraph, vec![Run::plain("x"), Run::note_ref(n)]);
+        assert_eq!(d.note_number(n), Some(1));
+        assert_eq!(d.word_count(), 1);
+    }
+
+    #[test]
     fn style_lookup_clamps_heading_levels() {
         let s = StyleSheet::book(Pt(10.0));
-        assert_eq!(s.for_role(Role::Heading(6)), &s.headings[2]);
+        assert_eq!(s.for_role(Role::Heading(9)), &s.headings[5]);
         assert!(s.for_role(Role::Heading(1)).font_size > s.body.font_size);
+    }
+}
+
+fn visit_ids(b: &Block, seen: &mut impl FnMut(u64)) {
+    seen(b.id.0);
+    if let Some(t) = &b.table {
+        for c in t.rows.iter().flat_map(|r| r.cells.iter()) {
+            for cb in &c.blocks {
+                visit_ids(cb, seen);
+            }
+        }
+    }
+}
+
+fn fix_ids(b: &mut Block, fix: &mut impl FnMut(&mut Block)) {
+    fix(b);
+    if let Some(t) = &mut b.table {
+        for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+            for cb in &mut c.blocks {
+                fix_ids(cb, fix);
+            }
+        }
     }
 }

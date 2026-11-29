@@ -12,7 +12,9 @@ pub const MM_PER_IN: f64 = 25.4;
 pub const PT_PER_MM: f64 = PT_PER_IN / MM_PER_IN;
 
 /// A length in PDF points.
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Default)]
+#[derive(
+    serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, PartialOrd, Default,
+)]
 pub struct Pt(pub f64);
 
 impl Pt {
@@ -52,7 +54,7 @@ impl std::ops::Mul<f64> for Pt {
 }
 
 /// Units a user can type or display.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unit {
     Pt,
     Mm,
@@ -103,7 +105,7 @@ impl fmt::Display for Unit {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ParseLengthError(pub String);
 
 impl fmt::Display for ParseLengthError {

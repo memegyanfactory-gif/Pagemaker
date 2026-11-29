@@ -2,6 +2,8 @@
 //! story tree (see `docs/architecture.md`).
 
 pub mod doc;
+pub mod edit;
+pub mod import;
 pub mod page;
 pub mod units;
 
