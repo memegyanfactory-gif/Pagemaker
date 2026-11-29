@@ -14,6 +14,7 @@ pm-text = { path = "crates/pm-text" }
 pm-layout = { path = "crates/pm-layout" }
 pm-pdf = { path = "crates/pm-pdf" }
 pm-render = { path = "crates/pm-render" }
+pm-pdfin = { path = "crates/pm-pdfin" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -831,6 +831,28 @@ impl Document {
     }
 }
 
+fn visit_ids(b: &Block, seen: &mut impl FnMut(u64)) {
+    seen(b.id.0);
+    if let Some(t) = &b.table {
+        for c in t.rows.iter().flat_map(|r| r.cells.iter()) {
+            for cb in &c.blocks {
+                visit_ids(cb, seen);
+            }
+        }
+    }
+}
+
+fn fix_ids(b: &mut Block, fix: &mut impl FnMut(&mut Block)) {
+    fix(b);
+    if let Some(t) = &mut b.table {
+        for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
+            for cb in &mut c.blocks {
+                fix_ids(cb, fix);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,27 +939,5 @@ mod tests {
         let s = StyleSheet::book(Pt(10.0));
         assert_eq!(s.for_role(Role::Heading(9)), &s.headings[5]);
         assert!(s.for_role(Role::Heading(1)).font_size > s.body.font_size);
-    }
-}
-
-fn visit_ids(b: &Block, seen: &mut impl FnMut(u64)) {
-    seen(b.id.0);
-    if let Some(t) = &b.table {
-        for c in t.rows.iter().flat_map(|r| r.cells.iter()) {
-            for cb in &c.blocks {
-                visit_ids(cb, seen);
-            }
-        }
-    }
-}
-
-fn fix_ids(b: &mut Block, fix: &mut impl FnMut(&mut Block)) {
-    fix(b);
-    if let Some(t) = &mut b.table {
-        for c in t.rows.iter_mut().flat_map(|r| r.cells.iter_mut()) {
-            for cb in &mut c.blocks {
-                fix_ids(cb, fix);
-            }
-        }
     }
 }
