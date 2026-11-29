@@ -280,6 +280,87 @@ impl History {
     }
 }
 
+/// Replace the plain text of `runs` with `new_text`, keeping formatting outside
+/// the edited region: the common prefix and suffix keep their runs, and the
+/// changed middle takes the formatting of the run where the edit starts. Note
+/// reference runs (no text) are kept where they were.
+pub fn replace_text(runs: &[Run], new_text: &str) -> Vec<Run> {
+    let old: String = runs.iter().map(|r| r.text.as_str()).collect();
+    if old == new_text {
+        return runs.to_vec();
+    }
+    if runs.is_empty() {
+        return vec![Run::plain(new_text)];
+    }
+    let ob = old.as_bytes();
+    let nb = new_text.as_bytes();
+    let mut pre = ob.iter().zip(nb).take_while(|(a, b)| a == b).count();
+    while !old.is_char_boundary(pre) || !new_text.is_char_boundary(pre) {
+        pre -= 1;
+    }
+    let max_suf = (ob.len() - pre).min(nb.len() - pre);
+    let mut suf = ob
+        .iter()
+        .rev()
+        .zip(nb.iter().rev())
+        .take(max_suf)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(ob.len() - suf) || !new_text.is_char_boundary(nb.len() - suf) {
+        suf -= 1;
+    }
+    let (del_start, del_end) = (pre, ob.len() - suf);
+    let inserted = &new_text[pre..nb.len() - suf];
+
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len() + 1);
+    let mut pos = 0usize;
+    let mut inserted_done = false;
+    for r in runs {
+        let (s, e) = (pos, pos + r.text.len());
+        pos = e;
+        if r.text.is_empty() {
+            out.push(r.clone());
+            continue;
+        }
+        let keep_left = &r.text[..del_start.clamp(s, e) - s];
+        let keep_right = &r.text[del_end.clamp(s, e) - s..];
+        let mut text = String::from(keep_left);
+        if !inserted_done && del_start >= s && del_start <= e {
+            text.push_str(inserted);
+            inserted_done = true;
+        }
+        text.push_str(keep_right);
+        if !text.is_empty() {
+            out.push(Run {
+                text,
+                ..r.clone()
+            });
+        }
+    }
+    if !inserted_done && !inserted.is_empty() {
+        out.push(Run::plain(inserted));
+    }
+    // Merge neighbours that ended up with identical formatting.
+    let mut merged: Vec<Run> = Vec::with_capacity(out.len());
+    for r in out {
+        match merged.last_mut() {
+            Some(l)
+                if !r.text.is_empty()
+                    && !l.text.is_empty()
+                    && l.emphasis == r.emphasis
+                    && l.link == r.link
+                    && l.note.is_none()
+                    && r.note.is_none()
+                    && l.char_style == r.char_style =>
+            {
+                l.text.push_str(&r.text)
+            }
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -353,6 +434,24 @@ mod tests {
         assert_eq!(d.setup, orig);
         h.redo(&mut d);
         assert_eq!(d.setup.columns, 5);
+    }
+
+    #[test]
+    fn replace_text_keeps_formatting_outside_the_edit() {
+        let mut b = Run::plain("bold");
+        b.emphasis.bold = true;
+        let runs = vec![Run::plain("A "), b, Run::plain(" word.")];
+        let out = replace_text(&runs, "A bold new word.");
+        assert_eq!(out.iter().map(|r| r.text.as_str()).collect::<String>(), "A bold new word.");
+        assert_eq!(out[1].text, "bold");
+        assert!(out[1].emphasis.bold);
+        let out = replace_text(&runs, "A bolder word.");
+        assert_eq!(out[1].text, "bolder");
+        assert!(out[1].emphasis.bold);
+        let out = replace_text(&runs, "Nothing");
+        assert_eq!(out.iter().map(|r| r.text.as_str()).collect::<String>(), "Nothing");
+        let out = replace_text(&[Run::plain("héllo")], "hélló");
+        assert_eq!(out[0].text, "hélló");
     }
 
     #[test]

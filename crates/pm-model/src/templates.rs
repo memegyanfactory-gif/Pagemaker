@@ -165,6 +165,37 @@ pub fn stylesheet(name: &str, base: Pt) -> StyleSheet {
     s
 }
 
+/// Scale every size in a style sheet (body size control): font sizes, leading,
+/// spacing and indents grow or shrink together, so custom edits survive.
+pub fn scaled(sheet: &StyleSheet, factor: f64) -> StyleSheet {
+    let mut s = sheet.clone();
+    let f = |p: &mut ParagraphStyle| {
+        p.font_size = Pt(p.font_size.0 * factor);
+        p.leading = Pt(p.leading.0 * factor);
+        p.space_before = Pt(p.space_before.0 * factor);
+        p.space_after = Pt(p.space_after.0 * factor);
+        p.first_line_indent = Pt(p.first_line_indent.0 * factor);
+        p.left_indent = Pt(p.left_indent.0 * factor);
+        p.right_indent = Pt(p.right_indent.0 * factor);
+    };
+    f(&mut s.body);
+    s.headings.iter_mut().for_each(f);
+    for p in [
+        &mut s.list_item,
+        &mut s.quote,
+        &mut s.caption,
+        &mut s.code,
+        &mut s.footnote,
+        &mut s.table_cell,
+    ] {
+        f(p);
+    }
+    for n in &mut s.custom {
+        f(&mut n.style);
+    }
+    s
+}
+
 /// Apply a template to a document's setup and styles at its current page size:
 /// margins and columns from the template, base size from the resulting measure.
 pub fn apply(name: &str, setup: &PageSetup) -> (PageSetup, StyleSheet) {
