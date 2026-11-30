@@ -9,5 +9,34 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-hypher = { version = "0.1.8", default-features = false, features = ["english", "alloc"] }
+# Hyphenation patterns (MIT/Apache-2.0). `alloc` lifts the 45-byte word limit
+# (long Cyrillic/Greek words would otherwise panic). Languages: TYPO-04.
+hypher = { version = "0.1.8", default-features = false, features = [
+    "alloc",
+    "english",
+    "german",
+    "french",
+    "spanish",
+    "italian",
+    "portuguese",
+    "dutch",
+    "swedish",
+    "danish",
+    "norwegian",
+    "finnish",
+    "polish",
+    "czech",
+    "slovak",
+    "slovenian",
+    "croatian",
+    "hungarian",
+    "russian",
+    "ukrainian",
+    "turkish",
+    "greek",
+    "catalan",
+] }
 rustybuzz = "0.20.1"
+# System font discovery (MIT). No memmap (plain reads) and no fontconfig parser
+# (Windows/macOS scan the font folders directly; Linux scans the usual dirs).
+fontdb = { version = "0.23.0", default-features = false, features = ["std", "fs"] }

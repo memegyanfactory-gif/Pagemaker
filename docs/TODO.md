@@ -167,12 +167,12 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 - [x] **PAGE-01** Preset data file from R Part 3 with name, group, exact dimensions in the defining unit, native orientation, region. — ✅ DONE: pm-model/data/page-presets.tsv
 - [ ] **PAGE-02** MVP preset groups: ISO A0–A10 (+2A0, 4A0), ISO B0–B10, US (Letter, Legal, Tabloid, Ledger, Executive, Statement), book trims (all KDP sizes), square (4 × 4, 5 × 5, 6 × 6, 8 × 8, 8.5 × 8.5, 12 × 12 in; 148, 210 mm), small portrait (4 × 5, 4 × 6, 5 × 7, 8 × 10 in). — ◐ PARTIAL: preset table exists; coverage of every listed group not re-verified
 - [ ] **PAGE-03** New Document dialog: searchable presets with thumbnails to scale, recent and favourite sizes, custom width × height. — ◐ PARTIAL: grouped preset dropdown + quick size chips; no searchable dialog with to-scale thumbnails, recents or favourites
-- [x] **PAGE-04** Units: mm, cm, in, pt, pica, px; type any unit in any field (`6in`, `148mm`, `36p0`); exact conversion, no rounding to whole points. — ✅ DONE: size, margin, bleed and slug fields accept typed units ("6in", "148 mm", "36p0", "2cm")
-- [x] **PAGE-05** Orientation toggle (disabled for squares); facing pages on/off; binding side. — ✅ DONE: orientation, facing pages, binding side (left/right)
-- [x] **PAGE-06** Margins: top, bottom, inside/outside (or left/right), link toggle; mirrored on facing pages. — ✅ DONE: four margins, inside/outside mirrored, "Link all four" toggle
+- [ ] **PAGE-04** Units: mm, cm, in, pt, pica, px; type any unit in any field (`6in`, `148mm`, `36p0`); exact conversion, no rounding to whole points. — ◐ PARTIAL: mm/in/pt switch in UI; parse_length supports cm/pica/px/"6in" but fields do not accept typed units yet
+- [ ] **PAGE-05** Orientation toggle (disabled for squares); facing pages on/off; binding side. — ◐ PARTIAL: orientation and facing pages; binding side not in UI
+- [ ] **PAGE-06** Margins: top, bottom, inside/outside (or left/right), link toggle; mirrored on facing pages. — ◐ PARTIAL: four margins, inside/outside mirrored; no link toggle
 - [x] **PAGE-07** Columns and gutter in document setup. — ✅ DONE: Columns section
-- [x] **PAGE-08** Bleed (default 3 mm metric / 0.125 in imperial) and slug (default 0), per side. — ✅ DONE: bleed uniform or per side; slug field
-- [x] **PAGE-09** Custom size limits and validation (minimum 10 mm, maximum 5080 mm / 200 in); save custom presets. — ✅ DONE: limits enforced; "Save size" stores custom presets (group "Custom" in the size list)
+- [ ] **PAGE-08** Bleed (default 3 mm metric / 0.125 in imperial) and slug (default 0), per side. — ◐ PARTIAL: uniform bleed in UI; per-side bleed and slug only in the model
+- [ ] **PAGE-09** Custom size limits and validation (minimum 10 mm, maximum 5080 mm / 200 in); save custom presets. — ◐ PARTIAL: limits enforced in the model; custom presets cannot be saved
 - [ ] **PAGE-10** Change Document Setup at any time → triggers LAY-11 with a before/after preview. — ◐ PARTIAL: change any time, undoable, live re-layout; no before/after preview
 - [x] **PAGE-11** "Try another size" switcher in the toolbar for one-click re-layout comparisons. — ✅ DONE: size chips in the Design tab (A4, A5, Letter, 6×9, 5×8, A6) re-fit the template
 
@@ -186,22 +186,22 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 - [ ] **UI-06** Text editing on canvas: caret, selection, IME, clipboard (plain and styled), drag selection, double/triple click. — ◐ PARTIAL: floating text editor over the block with live re-layout and run-preserving edits; not a true on-canvas caret, no IME/rich clipboard
 - [ ] **UI-07** Thread indicators on frames: start, continues-from, continues-to, overset (red), end — PageMaker's windowshade idea on frames (R 1.4). — ◐ PARTIAL: overset marker only
 - [ ] **UI-08** Loaded-text cursor: click overset marker then click or drag to create the next threaded frame; Shift for semi-auto, Alt for autoflow.
-- [ ] **UI-09** Rulers, movable zero point, margin and column guides, draggable ruler guides, snap to guides. — ◐ PARTIAL: rulers in the current unit with draggable guides (drag out of a ruler; drag back to delete), margin/column/bleed guides; movable zero point and snapping not yet
-- [x] **UI-10** **Unlimited undo/redo** with a history panel; every edit is a command. — ✅ DONE: unlimited undo/redo + History tab (click a step to go back); grouped edits for drags and typing
+- [ ] **UI-09** Rulers, movable zero point, margin and column guides, draggable ruler guides, snap to guides. — ◐ PARTIAL: margin, column and bleed guides; no rulers or draggable guides
+- [ ] **UI-10** **Unlimited undo/redo** with a history panel; every edit is a command. — ◐ PARTIAL: unlimited undo/redo via pm-model::edit::History (grouped drags); history panel UI not built
 - [ ] **UI-11** Keyboard shortcuts with a PageMaker/InDesign-familiar default set. — ◐ PARTIAL: Ctrl N/O/S/Shift S/E/P/Z/Y/0/1/±, V/T/H, Enter, Esc, Delete, arrows
-- [ ] **UI-12** View modes: normal, preview (no guides, clipped to trim), show bleed. — ◐ PARTIAL: Preview mode (W) hides guides, rulers and highlights; no separate "show bleed" view
+- [ ] **UI-12** View modes: normal, preview (no guides, clipped to trim), show bleed. — ◐ PARTIAL: guides on/off; no preview-clipped-to-trim mode
 - [x] **UI-13** Light and dark themes; high-DPI rendering. — ✅ DONE: light/dark, high-DPI
 - [x] **UI-14** First-run flow: "Drop a file to begin" with sample documents. — ✅ DONE: start screen with drop zone, sample, recents, crash recovery
 
 ### Typography
 
-- [ ] **TYPO-01** Font discovery from the system; embedded default open-licence font set; missing-font dialog with substitution. — ◐ PARTIAL: bundled Source Serif 4, Inter, JetBrains Mono (OFL); no system font discovery
-- [ ] **TYPO-02** Character formatting: family, style, size, leading, colour, tracking, kerning (metrics), baseline shift, caps/small caps, super/subscript, underline, strikethrough. — ◐ PARTIAL: bold/italic/underline/strike/superscript on selected text from the editor bar (Ctrl B/I/U), colour via character styles; tracking/baseline shift being added by the typography work
-- [ ] **TYPO-03** Paragraph formatting: alignment, indents, space before/after, keep options, hyphenation on/off, language. — ◐ PARTIAL: alignment, indents, spacing, keep options, hyphenation in the Styles tab; language per paragraph missing
-- [ ] **TYPO-04** Hyphenation dictionaries for the launch languages (set by D8); per-paragraph language. — ◐ PARTIAL: English only
-- [ ] **TYPO-05** Smart punctuation on import and while typing (quotes, dashes, ellipsis, non-breaking spaces before units).
-- [ ] **TYPO-06** Tabs with alignment and leaders.
-- [ ] **TYPO-07** Unicode throughout; OpenType ligatures and kerning on by default. — ◐ PARTIAL: kerning + ligatures via rustybuzz; fonts are Latin subsets
+- [ ] **TYPO-01** Font discovery from the system; embedded default open-licence font set; missing-font dialog with substitution. — ◐ PARTIAL: bundled Source Serif 4, Inter, JetBrains Mono (OFL), also registered by name; system discovery via fontdb (`FontBook::system_families`, `load_family`, TTC faces extracted); `family_name` on paragraph/char styles with generic fallback and `LayoutCache::missing_fonts()`. Missing: font picker + missing-font dialog in the app; PDF embedding of CFF (.otf) faces (`Font::is_cff`)
+- [ ] **TYPO-02** Character formatting: family, style, size, leading, colour, tracking, kerning (metrics), baseline shift, caps/small caps, super/subscript, underline, strikethrough. — ◐ PARTIAL: bold/italic/underline/strike/super/sub/small caps/colour, paragraph + char-style tracking (in glyph advances, so breaking/screen/PDF agree) and char-style baseline shift in model and layout; no per-run UI, no tracking/baseline-shift controls
+- [ ] **TYPO-03** Paragraph formatting: alignment, indents, space before/after, keep options, hyphenation on/off, language. — ◐ PARTIAL: alignment, indents, spacing, keep options, hyphenation in the Styles tab; `ParagraphStyle.language` in the model (no UI yet)
+- [ ] **TYPO-04** Hyphenation dictionaries for the launch languages (set by D8); per-paragraph language. — ◐ PARTIAL: 22 languages via hypher (en de fr es it pt nl sv da nb fi pl cs sk sl hr hu ru uk tr el ca), `ParagraphStyle.language` → document language → English; missing: language dropdown in the app (`pm_text::lang::HYPHENATION_LANGUAGES`)
+- [ ] **TYPO-05** Smart punctuation on import and while typing (quotes, dashes, ellipsis, non-breaking spaces before units). — ◐ PARTIAL: `pm_text::smart_punctuation(text, lang)` (language-aware quotes, apostrophes/decades, primes, dashes, ellipsis, NBSP before units, French spacing); the composer never breaks at no-break spaces; missing: app hooks (import option, while typing)
+- [ ] **TYPO-06** Tabs with alignment and leaders. — ◐ PARTIAL: `ParagraphStyle.tabs` (left/centre/right/decimal, dot/dash/underline leaders, default every 0.5 in) in the composer; ragged lines re-measure tabs per line, justified lines treat them as fixed boxes; missing: tab ruler/editor UI
+- [ ] **TYPO-07** Unicode throughout; OpenType ligatures and kerning on by default. — ◐ PARTIAL: kerning, liga, calt via rustybuzz (kept over HarfRust: not drop-in); real small caps (`smcp`) when the font has them, else fake; old-style figures (`onum`) on paragraph/char styles; bundled fonts are Latin subsets (no smcp/onum)
 
 ### Images
 
@@ -213,7 +213,7 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 
 ### Styles and masters
 
-- [ ] **STY-01** Paragraph styles with based-on and next-style; **character styles** (the feature PageMaker never had). — ◐ PARTIAL: named paragraph styles + character styles (create, rename, delete, bold/italic/small caps/family/colour/size, applied to editor selection); based-on/next not used yet
+- [ ] **STY-01** Paragraph styles with based-on and next-style; **character styles** (the feature PageMaker never had). — ◐ PARTIAL: named paragraph styles (new/rename/delete/apply); character styles in model + layout but no UI; based-on/next not used
 - [ ] **STY-02** Styles panel: apply, edit, duplicate, delete-and-replace; override indicator and clear overrides. — ◐ PARTIAL: Styles tab edits every role style live; no override indicator / clear overrides
 - [x] **STY-03** Role-to-style mapping: imported roles (Heading 1, Body, Caption, Footnote…) map to styles of the chosen template. — ✅ DONE: roles map to the template style sheet
 - [ ] **STY-04** One master page (left/right) with margins, columns, running header/footer and page-number marker. — ◐ PARTIAL: one automatic master: margins, columns, folio, running heads; not user-editable
@@ -232,7 +232,7 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 - [x] **AI-01** Tool layer: every editor command is callable as a typed tool (the same commands the UI and undo use). — ✅ DONE: pm-ai: 19 tools mapping to pm-model::edit::Command
 - [x] **AI-02** Assistant panel: chat that can read document structure and call tools; every action is one undo step and shown as a reviewable change. — ✅ DONE: AI tab: chat, proposed-changes review, Apply = one undo step (not yet tried against the live API)
 - [x] **AI-03** "Fix this" actions: resolve overset, tidy widows/orphans, fix a heading level, re-run role detection on a selection. — ✅ DONE: Fix overset, Tidy widows, Check selected block
-- [x] **AI-04** Layout suggestions on import: propose template, base size and margins for the chosen page size, with a reason. — ✅ DONE: "Suggest a layout" asks Claude when a key is set (worker thread), else rules; also applied on import (rules)
+- [ ] **AI-04** Layout suggestions on import: propose template, base size and margins for the chosen page size, with a reason. — ◐ PARTIAL: rules version wired ("Suggest a layout", and on import); AI version exists in pm-ai but is not wired
 - [x] **AI-05** Settings: provider, API key (stored in the OS credential store), model tier, monthly spend cap, "ask before sending". — ✅ DONE: API key in OS credential store, models, monthly cap, ask-before-sending
 
 ### File format and saving
