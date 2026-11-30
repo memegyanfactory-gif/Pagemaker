@@ -159,10 +159,37 @@ pub fn is_page_number(t: &str) -> bool {
 /// Find running headers, footers and folios (IMP-17). Keys are (page index, line
 /// index); a line qualifies when it sits in the top/bottom 8% band and either
 /// repeats (digits normalised) on at least 40% of pages, is a bare page number,
-/// or is marked as an artifact in a tagged PDF.
+/// or is marked as an artifact in a tagged PDF, or is a short line, smaller than
+/// the typical text, that repeats a heading from the body (chapter-title running
+/// heads, often in capitals).
 pub fn furniture(pages: &[(&[Line], f32)]) -> HashMap<(usize, usize), BlockKind> {
     let n = pages.len();
     let mut counts: HashMap<(bool, String), Vec<usize>> = HashMap::new();
+    // Body text outside the bands, normalised, lines in column/vertical order, so
+    // a heading broken over two lines still matches.
+    let mut body = String::from(" ");
+    let mut sizes: Vec<f32> = pages
+        .iter()
+        .flat_map(|(ls, _)| ls.iter().map(|l| l.size))
+        .collect();
+    sizes.sort_by(|a, b| a.total_cmp(b));
+    let median = sizes.get(sizes.len() / 2).copied().unwrap_or(10.0);
+    for (lines, h) in pages.iter() {
+        let mut ls: Vec<&Line> = lines
+            .iter()
+            .filter(|l| geom::in_band(l, *h).is_none())
+            .collect();
+        ls.sort_by(|a, b| {
+            a.col
+                .map_or(-1, |c| c as i64)
+                .cmp(&b.col.map_or(-1, |c| c as i64))
+                .then(a.v.total_cmp(&b.v))
+        });
+        for l in ls {
+            body.push_str(&furniture_key(&l.text()));
+            body.push(' ');
+        }
+    }
     for (pi, (lines, h)) in pages.iter().enumerate() {
         for l in lines.iter() {
             if let Some(top) = geom::in_band(l, *h) {
@@ -195,9 +222,15 @@ pub fn furniture(pages: &[(&[Line], f32)]) -> HashMap<(usize, usize), BlockKind>
                 && counts
                     .get(&(top, furniture_key(&text)))
                     .is_some_and(|p| p.len() >= need);
+            let key = furniture_key(&text);
+            let echoes_heading = n >= 2
+                && l.size < 0.97 * median
+                && key.chars().filter(|c| c.is_alphabetic()).count() >= 4
+                && key.split(' ').count() <= 12
+                && body.contains(&format!(" {key} "));
             if is_page_number(&text) {
                 out.insert((pi, li), BlockKind::PageNumber);
-            } else if repeats || artifact {
+            } else if repeats || artifact || echoes_heading {
                 out.insert((pi, li), kind);
             }
         }

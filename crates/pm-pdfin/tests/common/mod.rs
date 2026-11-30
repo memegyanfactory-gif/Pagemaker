@@ -8,7 +8,7 @@ use pm_model::doc::{Document, StyleSheet};
 use pm_model::page::{find_preset, PageSetup};
 use pm_model::units::Pt;
 use pm_pdf::{export, PdfOptions};
-use pm_text::font::{load_bundled_serif, FontBook};
+use pm_text::font::{load_bundled, FontBook};
 
 pub const WELCOME: &str = include_str!("../../../../assets/samples/welcome.md");
 
@@ -25,9 +25,7 @@ pub fn styles(size: f64) -> StyleSheet {
 /// Lay out `doc` and export it; returns the PDF bytes and the page count.
 pub fn pdf_of(doc: &Document, title: &str) -> (Vec<u8>, usize) {
     let mut book = FontBook::default();
-    let fonts = Fonts {
-        text: load_bundled_serif(&mut book).expect("bundled fonts"),
-    };
+    let fonts: Fonts = load_bundled(&mut book).expect("bundled fonts");
     let r = layout(
         doc,
         &book,
@@ -41,6 +39,7 @@ pub fn pdf_of(doc: &Document, title: &str) -> (Vec<u8>, usize) {
         &PdfOptions {
             title: title.into(),
             include_bleed: true,
+            ..PdfOptions::default()
         },
     );
     (bytes, r.pages.len())

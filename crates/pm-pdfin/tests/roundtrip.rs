@@ -102,6 +102,19 @@ fn letter_and_small_pages() {
         let imp = import_pdf(&bytes, "x.pdf", setup(preset, 1), styles(size)).unwrap();
         assert_no_words_lost(&src, &imp.doc);
         assert_same_outline(&src, &imp.doc);
+        if preset == "A6" {
+            // Small pages get chapter-title running heads (in capitals): they
+            // are furniture, not body text.
+            assert!(
+                imp.doc
+                    .furniture
+                    .headers
+                    .iter()
+                    .any(|h| h.starts_with("CHAPTER")),
+                "{:?}",
+                imp.doc.furniture
+            );
+        }
     }
 }
 
