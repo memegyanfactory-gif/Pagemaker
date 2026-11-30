@@ -15,6 +15,9 @@ pdf-writer = "0.15.0"
 pm-text.workspace = true
 miniz_oxide = "0.9.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "tiff", "bmp"] }
+subsetter = { version = "0.2.6", default-features = false }
+xmp-writer = "0.3"
+moxcms = "0.8.1"
 
 [dev-dependencies]
 pm-render.workspace = true

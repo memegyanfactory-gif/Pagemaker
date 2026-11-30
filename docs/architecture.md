@@ -89,10 +89,15 @@ In the app, `Canvas`:
 
 ## 7. PDF (`pm-pdf`)
 
-- Fonts embedded whole as CIDFontType2 / Identity-H with a `/W` widths array and a ToUnicode CMap built from shaping clusters (copy/search work).
+Modules: `lib.rs` (options, page writing), `fonts.rs`, `color.rs`, `marks.rs`, `tags.rs`.
+
+- **Fonts** (`fonts.rs`): subset with `subsetter` to the glyphs used; CIDFontType2 / Identity-H (CIDFontType0 + FontFile3/OpenType for CFF fonts). Glyph IDs are renumbered densely; content streams, `/W` and the ToUnicode CMap (built from shaping clusters) all use the new IDs as CIDs, with `CIDToGIDMap /Identity`. Subset names carry a six-letter tag. Font programs are Flate-compressed. If subsetting fails the whole font is embedded with CID = GID.
 - Glyphs written with `TJ`; kerning and other deviations from default advances become TJ adjustments; glyphs with offsets get their own text matrix.
-- `MediaBox` = trim + bleed, `BleedBox` = MediaBox, `TrimBox` = page (EXP-02). Content streams FlateDecode-compressed.
-- Next: font subsetting, PDF/X-4 output intent and CMYK (EXP-21), tagged PDF (EXP-27).
+- **Boxes**: `MediaBox` = trim + bleed (+ 18 pt slug per side when printer's marks are on), `BleedBox` = trim + bleed, `TrimBox` = page (EXP-02). Content streams FlateDecode-compressed.
+- **Colour** (`color.rs`, EXP-20): `PdfColor::Cmyk` converts text, fills and images from sRGB to DeviceCMYK with `moxcms`. The output profile is either user-supplied or "PM Generic CMYK", an ICC v4 output profile generated in code (idealised subtractive model, full GCR, A2B0/B2A0 CLUTs). Neutral greys, including near-black body text, go to K only. Colour JPEGs are decoded and re-written as Flate CMYK; grey JPEGs pass through (DeviceGray).
+- **PDF/X-4** (`PdfStandard::X4`, F-09/EXP-21): implies CMYK; PDF 1.6 header; GTS_PDFX output intent with the ICC profile; `GTS_PDFXVersion` in Info and XMP (`pdfxid`); `Trapped /False`; XMP with dates, DocumentID/InstanceID, VersionID, RenditionClass; trailer `/ID`; link annotations dropped; pages with soft-masked images get a CMYK transparency group. Validated structurally in tests only — an external preflight is still to do.
+- **Printer's marks** (`marks.rs`, EXP-22): crop, bleed, registration targets and a page-information line (file, page, date, shaped in a document font so it is embedded), all in the `/All` separation, outside the bleed box.
+- **Tagged PDF** (`tags.rs`, EXP-27, basic): with `export_document` and `tagged`, a structure tree Document → H1–H6/P/L–LI–LBody/BlockQuote/Caption/Table/Figure(+Alt, Caption). Runs and images are matched to `PageLayout.blocks` by position; folios and running heads are pagination artifacts, rules and marks artifacts. Not yet: table cells, nested lists, PDF/UA identification.
 
 ## 8. App (`pm-app`)
 

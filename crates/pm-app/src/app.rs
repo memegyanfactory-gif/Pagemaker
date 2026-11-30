@@ -1000,18 +1000,39 @@ impl App {
     }
 
     pub(crate) fn pdf_bytes(&self, d: &ExportDialog) -> Vec<u8> {
-        pm_pdf::export_with(
+        // "Print shop" (preset 2) is PDF/X-4: CMYK through the output profile.
+        // The "Printer's marks" box turns on crop, bleed and registration marks
+        // and the page-information line.
+        let print_shop = d.preset == 2;
+        pm_pdf::export_document(
+            &self.doc,
             &self.layout,
             &self.book,
-            &self.doc.assets,
             &pm_pdf::PdfOptions {
                 title: self.title(),
                 author: self.doc.meta.author.clone(),
                 language: self.doc.meta.language.clone(),
                 include_bleed: d.bleed,
-                crop_marks: d.crop_marks,
                 pages: (!d.all_pages).then_some((d.from, d.to)),
                 bookmarks: true,
+                file_name: self
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                color: if print_shop {
+                    pm_pdf::PdfColor::Cmyk
+                } else {
+                    pm_pdf::PdfColor::Rgb
+                },
+                standard: if print_shop {
+                    pm_pdf::PdfStandard::X4
+                } else {
+                    pm_pdf::PdfStandard::None
+                },
+                tagged: true,
+                ..pm_pdf::PdfOptions::default().with_printer_marks(d.crop_marks)
             },
         )
     }

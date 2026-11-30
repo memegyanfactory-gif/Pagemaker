@@ -4,13 +4,13 @@
 >
 > **Legend:** `[x] … ✅ DONE` = finished and tested · `[ ] … ◐ PARTIAL` = started; the note says exactly what is missing · `[ ]` with no note = not started.
 >
-> **Where we are:** Phase 0 done (except paperwork items). **Phase 1 is in progress: 45 of 107 items done, 53 partial.** A few Phase 2 items were done early (ODT/RTF/HTML import, endnotes, crop marks, running heads). Overall 270 items: 46 done, 64 partial.
+> **Where we are:** Phase 0 done (except paperwork items). **Phase 1 is in progress: 46 of 107 items done, 52 partial.** A few Phase 2 items were done early (ODT/RTF/HTML import, endnotes, crop marks, running heads). Overall 270 items: 47 done, 67 partial.
 >
 > **What exists (all 100% Rust, on `main` at github.com/memegyanfactory-gif/Pagemaker):**
 > - `pm-model` — schema v1, undoable command layer (`edit.rs`), templates, import types
 > - `pm-text` — shaping, hyphenation, Knuth–Plass; per-run size/rise/colour/decoration
 > - `pm-layout` — autoflow with lists, tables (header repeat), figures, footnotes, endnotes, code, page breaks, running heads, outline, hit areas
-> - `pm-render` / `pm-pdf` — screen and PDF from one display list; images, links, bookmarks, crop marks
+> - `pm-render` / `pm-pdf` — screen and PDF from one display list; images, links, bookmarks; subset fonts; CMYK via moxcms; PDF/X-4; printer's marks; basic tagged PDF
 > - `pm-import` — DOCX, Markdown, text, ODT, RTF, HTML, images (36 tests)
 > - `pm-ai` — Claude client, semantic pass, assistant with 19 tools, layout suggestions (35 tests)
 > - `pm-file` — native `.pmd2` format, atomic save, autosave/recovery, hand-off package
@@ -21,7 +21,7 @@
 > 1. ~~PDF import~~ — done and merged (pm-pdfin); end-to-end test exports the sample to PDF and re-imports it in the app.
 > 2. ~~Click-test the new UI~~ — done with headless egui_kittest tests (`cargo test -p pm-app`; set `PM_UI_SHOTS=1` for screenshots in `target/ui-shots/`). They found and fixed: shortcuts dead after clicking a button, a missing-glyph button.
 > 3. ~~Start-screen overlap~~ — fixed.
-> 4. Then the remaining Phase 1 gaps listed as ◐ below (on-canvas caret editing, frames and handles, rulers, character-style UI, font subsetting/krilla, system fonts, test corpus TEST-01/02/06).
+> 4. Then the remaining Phase 1 gaps listed as ◐ below (on-canvas caret editing, frames and handles, rulers, character-style UI, system fonts, test corpus TEST-01/02/06).
 >
 > **Environment notes:** Smart App Control was switched off by the owner on 2026-11-30 (it was blocking every freshly built program with os error 4551). Git author is set per-repo. Edits via shell heredocs break on quotes in this harness; write a script file instead.
 
@@ -103,7 +103,7 @@ Goal: prove the risky parts before building features.
 - [x] **F-06** Spike — rendering: draw the same display list on screen (`pm-render` in the egui app) and to PDF (`pm-pdf`, pdf-writer); verified by rendering the PDF with an independent rasteriser (hayro) and comparing (0.7% of inked blocks differ = anti-aliasing noise). _Still open: frame-rate measurement on a 200-page document; tiled rendering beyond ~24 Mpx per page._
 - [x] **F-07** Spike — PDF read: extract text runs with font, size and position from 10 varied PDFs using PDFium; read the structure tree where present. — ✅ DONE: pure-Rust pm-pdfin (hayro-syntax/font/cmap); checked on 9 real PDFs on this machine (8 imported, 1 was not a PDF)
 - [ ] **F-08** Spike — semantic pass: send block lists from F-07 to the LLM with a JSON schema; measure role accuracy, cost and time per page. — ◐ PARTIAL: pm-ai semantic pass built and mock-tested (35 tests); accuracy/cost/time not yet measured on real documents
-- [ ] **F-09** Spike — PDF/X-4: write a CMYK page with an output intent, TrimBox and BleedBox using pdf-writer; validate in Acrobat Preflight.
+- [ ] **F-09** Spike — PDF/X-4: write a CMYK page with an output intent, TrimBox and BleedBox using pdf-writer; validate in Acrobat Preflight. — ◐ PARTIAL: written (pm-pdf `PdfStandard::X4`) and checked structurally in tests; Acrobat/callas preflight not yet run
 - [ ] **F-10** Collect the evaluation corpus (see TEST-01) — at least 60 documents with permission to use.
 - [x] **F-11** Licence audit of every planned dependency; record in `docs/licenses.md` (R 4.10). — ✅ DONE: docs/licenses.md — all 424 crates permissive
 - [ ] **F-12** Verify the **[bk]** PageMaker facts in R Part 1 against the PageMaker 7.0 User Guide and update `research.md`.
@@ -221,11 +221,11 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 
 ### Export and print
 
-- [ ] **EXP-01** PDF export via krilla: embedded subset fonts, images at chosen quality, page range. — ◐ PARTIAL: pdf-writer (not krilla); fonts embedded whole (no subsetting); images; page range
+- [ ] **EXP-01** PDF export via krilla: embedded subset fonts, images at chosen quality, page range. — ◐ PARTIAL: pdf-writer (not krilla); fonts subset with `subsetter` and Flate-compressed (welcome.md, Letter: 188 514 → 36 037 bytes, −81%; text still extracts, hayro render test passes); images; page range. Missing: image quality/downsampling choice
 - [x] **EXP-02** Correct MediaBox, TrimBox, BleedBox; optional crop marks and bleed. — ✅ DONE: MediaBox/TrimBox/BleedBox + crop marks option
 - [x] **EXP-03** Bookmarks from headings; live hyperlinks. — ✅ DONE: bookmarks from headings, live links
 - [ ] **EXP-04** Print dialog using the operating system printer, with scale-to-fit and page range. — ◐ PARTIAL: Print exports a PDF and opens the system viewer
-- [ ] **EXP-05** Export preset: "Screen", "Home/office print", "Print shop (RGB→CMYK with profile)". — ◐ PARTIAL: Screen / Home print / Print shop presets; no CMYK conversion
+- [x] **EXP-05** Export preset: "Screen", "Home/office print", "Print shop (RGB→CMYK with profile)". — ✅ DONE (except real-press validation): Screen / Home print / Print shop; Print shop = PDF/X-4, RGB→CMYK through the output profile, bleed, printer's marks
 
 ### AI assistant (MVP scope)
 
@@ -360,14 +360,14 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 
 ### Export, print and long documents
 
-- [ ] **EXP-20** Colour-managed output: document CMYK/RGB working profiles, rendering intent, RGB→CMYK conversion with LittleCMS.
-- [ ] **EXP-21** **PDF/X-4** export with output intent, spot colours preserved, overprint attributes (R 4.8).
-- [ ] **EXP-22** Printer's marks: crop, bleed, registration, colour bars, page information; slug included on request. — ◐ PARTIAL: crop marks only
+- [ ] **EXP-20** Colour-managed output: document CMYK/RGB working profiles, rendering intent, RGB→CMYK conversion with LittleCMS. — ◐ PARTIAL: pure-Rust `moxcms` instead of LittleCMS; sRGB → CMYK for text, fills and images through a generated "PM Generic CMYK" ICC v4 profile (idealised press, full GCR: neutrals and near-black text on K only) or a user-supplied CMYK profile (`PdfOptions::output_profile`, no UI yet). Missing: document working profiles, rendering-intent choice, a real press characterisation (FOGRA/GRACoL not redistributable)
+- [ ] **EXP-21** **PDF/X-4** export with output intent, spot colours preserved, overprint attributes (R 4.8). — ◐ PARTIAL: output intent (GTS_PDFX + ICC), PDF 1.6 header, GTS_PDFXVersion in Info and XMP (pdfxid), Trapped /False, file ID, XMP (dates, DocumentID, RenditionClass), Trim/BleedBox, fonts embedded, no encryption, links dropped, transparency group in CMYK. Missing: spot colours, overprint attributes, external preflight
+- [ ] **EXP-22** Printer's marks: crop, bleed, registration, colour bars, page information; slug included on request. — ◐ PARTIAL: crop, bleed, registration targets and page information (file, page, date) in the slug, in the /All separation; no colour bars
 - [ ] **EXP-23** Separations and overprint preview; ink list; convert spot to process at export.
 - [ ] **EXP-24** Live preflight panel with profiles (KDP, IngramSpark, generic offset, office printer): fonts, image resolution, colour space, bleed, overset, hairlines, minimum margins.
 - [ ] **EXP-25** Booklet imposition (successor to Build Booklet): 2-up saddle stitch, perfect bound, consecutive; creep; sheet size presets incl. SRA3 (R 1.11).
 - [ ] **EXP-26** Print: tiling, thumbnails/n-up, reader's spreads, printer presets.
-- [ ] **EXP-27** Tagged PDF with reading order, alt text, headings, lists, tables; PDF/UA-1 via krilla; veraPDF validation in CI.
+- [ ] **EXP-27** Tagged PDF with reading order, alt text, headings, lists, tables; PDF/UA-1 via krilla; veraPDF validation in CI. — ◐ PARTIAL: basic structure tree (Document → H1–H6, P, L/LI/LBody, BlockQuote, Caption, Table, Figure with alt + Caption), runs matched to block areas by position, folios/running heads as pagination artifacts, rules and marks as artifacts, ParentTree, MarkInfo, Lang. Missing: table cells (TR/TD), nested lists, Lbl, PDF/UA identification, veraPDF
 - [ ] **EXP-28** Export to images (PNG/JPEG/TIFF per page), SVG, and DOCX/Markdown of the text.
 - [ ] **EXP-29** Reflowable EPUB export from the semantic layer.
 - [ ] **EXP-30** Table of contents generated from styles, live update, PDF bookmarks (R 1.9).

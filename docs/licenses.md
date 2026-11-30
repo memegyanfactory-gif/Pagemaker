@@ -34,6 +34,15 @@ Notes on the few that need a second look:
 |---|---|
 | Source Serif 4, Inter, JetBrains Mono (`assets/fonts`) | SIL Open Font License 1.1: bundling and PDF embedding allowed |
 | Hyphenation patterns (`hypher`, English) | MIT/Apache (patterns derived from TeX hyphenation files under permissive terms) |
+| "PM Generic CMYK" ICC output profile (generated at run time by `pm-pdf/src/color.rs` and embedded in PDF/X output intents) | Our own work, no third-party data: an idealised subtractive press model computed in code. Ships under the app's licence; the profile's copyright tag says it may be used freely. Industry characterisations (FOGRA39/51, GRACoL, SWOP) are **not** bundled: their ICC files are free to use but their redistribution terms vary, so users supply them through `PdfOptions::output_profile`. |
+
+## PDF export dependencies (added 2026-11-30)
+
+| Crate | Licence | Use |
+|---|---|---|
+| `subsetter` 0.2.6 (Typst team; default features off) | MIT OR Apache-2.0 | Font subsetting (EXP-01) |
+| `xmp-writer` 0.3.3 (Typst team) | MIT OR Apache-2.0 | XMP metadata for PDF/X-4 |
+| `moxcms` 0.8.1 (already in the tree via `image`) | BSD-3-Clause OR Apache-2.0 | ICC colour management, RGB → CMYK (EXP-20) |
 
 ## Policy
 

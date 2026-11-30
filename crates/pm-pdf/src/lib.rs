@@ -1,23 +1,62 @@
-//! PDF export of the layout display list (F-06, EXP-01, EXP-02).
+//! PDF export of the layout display list (F-06, F-09, EXP-01, EXP-02, EXP-20,
+//! EXP-21, EXP-22, EXP-27).
 //!
-//! Fonts are embedded as CID TrueType (Identity-H) with a ToUnicode map so the
-//! text stays searchable and copyable. Glyph positions come straight from the
-//! shaped runs used on screen, so print matches the canvas exactly.
+//! Fonts are embedded as CID fonts (Identity-H), subset to the glyphs used,
+//! with a ToUnicode map so the text stays searchable and copyable. Glyph
+//! positions come straight from the shaped runs used on screen, so print
+//! matches the canvas exactly.
 //!
-//! Page boxes: MediaBox = trim + bleed (+ room for crop marks), BleedBox = trim +
-//! bleed, TrimBox = the page. Headings become bookmarks and links stay live
-//! (EXP-03); images are embedded (JPEG passed through, others Flate-compressed
-//! with an alpha soft mask).
+//! Page boxes: MediaBox = trim + bleed (+ slug for printer's marks), BleedBox =
+//! trim + bleed, TrimBox = the page. Headings become bookmarks and links stay
+//! live (EXP-03, not in PDF/X); images are embedded (JPEG passed through in RGB
+//! output, others Flate-compressed with an alpha soft mask).
+//!
+//! Print output: [`PdfColor::Cmyk`] converts every colour and image to
+//! DeviceCMYK through an ICC output profile (see `color.rs`);
+//! [`PdfStandard::X4`] adds what PDF/X-4 requires (output intent, version keys,
+//! XMP, Trapped, file ID). Conformance is checked structurally in tests only; a
+//! real preflight (Acrobat, callas pdfToolbox) is still to do.
+
+mod color;
+mod fonts;
+mod marks;
+mod tags;
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 
 use pdf_writer::types::{
-    ActionType, AnnotationType, CidFontType, FontFlags, PageMode, SystemInfo, UnicodeCmap,
+    ActionType, AnnotationType, OutputIntentSubtype, PageMode, TabOrder, TrappingStatus,
 };
-use pdf_writer::{Content, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
-use pm_layout::{GlyphRun, LayoutResult};
-use pm_model::doc::{Asset, AssetId};
+use pdf_writer::{Content, Date, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
+use pm_layout::{GlyphRun, LayoutResult, PageLayout};
+use pm_model::doc::{Asset, AssetId, Document};
 use pm_text::font::{FontBook, FontId};
+
+pub use color::{generic_cmyk_icc, GENERIC_CMYK_NAME};
+
+use color::CmykConverter;
+use fonts::{Embedded, UsedGlyphs};
+
+/// Colour model of the output (EXP-05, EXP-20).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfColor {
+    /// Device RGB, as on screen.
+    #[default]
+    Rgb,
+    /// Everything converted to DeviceCMYK through the output profile.
+    Cmyk,
+}
+
+/// PDF standard the file is written to (F-09, EXP-21).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfStandard {
+    #[default]
+    None,
+    /// PDF/X-4 (ISO 15930-7:2010). Implies [`PdfColor::Cmyk`]; drops link
+    /// annotations.
+    X4,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PdfOptions {
@@ -27,12 +66,33 @@ pub struct PdfOptions {
     pub language: String,
     /// Include the bleed area in the MediaBox.
     pub include_bleed: bool,
-    /// Draw trim marks outside the bleed (EXP-02).
+    /// Draw trim (crop) marks outside the bleed (EXP-02).
     pub crop_marks: bool,
+    /// Bleed marks at the corners of the bleed box (EXP-22).
+    pub bleed_marks: bool,
+    /// Registration targets centred on each side, in the slug (EXP-22).
+    pub registration_marks: bool,
+    /// File name, page number and date in the bottom slug (EXP-22).
+    pub page_info: bool,
+    /// File name shown by `page_info`; empty = the title.
+    pub file_name: String,
     /// 1-based inclusive page range; `None` = all pages (EXP-01).
     pub pages: Option<(usize, usize)>,
     /// Bookmarks from headings (EXP-03).
     pub bookmarks: bool,
+    /// Embed only the glyphs used (EXP-01).
+    pub subset_fonts: bool,
+    pub color: PdfColor,
+    pub standard: PdfStandard,
+    /// CMYK ICC output profile; `None` = the generated "PM Generic CMYK".
+    pub output_profile: Option<Vec<u8>>,
+    /// Output condition name for the output intent (used with `output_profile`).
+    pub output_condition: String,
+    /// Write a structure tree (tagged PDF, EXP-27). Roles come from the
+    /// document when exported with [`export_document`].
+    pub tagged: bool,
+    /// Creation time, seconds since the Unix epoch (UTC); `None` = now.
+    pub timestamp: Option<i64>,
 }
 
 impl Default for PdfOptions {
@@ -43,15 +103,41 @@ impl Default for PdfOptions {
             language: String::new(),
             include_bleed: true,
             crop_marks: false,
+            bleed_marks: false,
+            registration_marks: false,
+            page_info: false,
+            file_name: String::new(),
             pages: None,
             bookmarks: true,
+            subset_fonts: true,
+            color: PdfColor::Rgb,
+            standard: PdfStandard::None,
+            output_profile: None,
+            output_condition: String::new(),
+            tagged: false,
+            timestamp: None,
         }
     }
 }
 
-/// Distance from the trim edge to where crop marks start, beyond the bleed.
-const MARK_OFFSET: f64 = 3.0;
-const MARK_LEN: f64 = 14.0;
+impl PdfOptions {
+    /// All printer's marks on or off (crop, bleed, registration, page info).
+    pub fn with_printer_marks(mut self, on: bool) -> Self {
+        self.crop_marks = on;
+        self.bleed_marks = on;
+        self.registration_marks = on;
+        self.page_info = on;
+        self
+    }
+
+    fn any_marks(&self) -> bool {
+        self.crop_marks || self.bleed_marks || self.registration_marks || self.page_info
+    }
+
+    fn cmyk(&self) -> bool {
+        self.color == PdfColor::Cmyk || self.standard == PdfStandard::X4
+    }
+}
 
 /// Pixel data ready for an image XObject.
 enum ImageData {
@@ -96,10 +182,12 @@ fn jpeg_info(b: &[u8]) -> Option<(u32, u32, u8)> {
     None
 }
 
-fn prepare_image(asset: &Asset) -> Option<ImageData> {
+/// Decode an asset. For CMYK output only grey JPEGs pass through untouched
+/// (DeviceGray is allowed in PDF/X); colour JPEGs are decoded for conversion.
+fn prepare_image(asset: &Asset, cmyk: bool) -> Option<ImageData> {
     let bytes = asset.bytes.as_slice();
     if let Some((w, h, components)) = jpeg_info(bytes) {
-        if components == 1 || components == 3 {
+        if components == 1 || (components == 3 && !cmyk) {
             return Some(ImageData::Jpeg {
                 bytes: bytes.to_vec(),
                 w,
@@ -127,25 +215,100 @@ fn prepare_image(asset: &Asset) -> Option<ImageData> {
     })
 }
 
-fn rgb(c: [u8; 3]) -> (f32, f32, f32) {
-    (
-        c[0] as f32 / 255.0,
-        c[1] as f32 / 255.0,
-        c[2] as f32 / 255.0,
-    )
+/// Sets fill colours in RGB or, through the output profile, CMYK.
+struct Paint {
+    cmyk: Option<CmykConverter>,
 }
 
-struct Ids(i32);
+impl Paint {
+    fn fill(&mut self, content: &mut Content, c: [u8; 3]) {
+        match &mut self.cmyk {
+            Some(cv) => {
+                let [c, m, y, k] = cv.flat(c);
+                content.set_fill_cmyk(c, m, y, k);
+            }
+            None => {
+                content.set_fill_rgb(
+                    c[0] as f32 / 255.0,
+                    c[1] as f32 / 255.0,
+                    c[2] as f32 / 255.0,
+                );
+            }
+        }
+    }
+}
+
+pub(crate) struct Ids(i32);
 impl Ids {
-    fn next(&mut self) -> Ref {
+    pub(crate) fn next(&mut self) -> Ref {
         self.0 += 1;
         Ref::new(self.0)
     }
 }
 
+/// Where the trim box sits in the media box, and the media size.
+#[derive(Clone, Copy)]
+pub(crate) struct Geometry {
+    /// Offset of the trim box's bottom-left corner in the media box.
+    pub ox: f64,
+    pub oy: f64,
+    pub media_w: f64,
+    pub media_h: f64,
+    /// Bleed used for the page: top, right, bottom, left.
+    pub bleed: [f64; 4],
+}
+
+fn geometry(page: &PageLayout, opts: &PdfOptions) -> Geometry {
+    let bleed = if opts.include_bleed || opts.any_marks() {
+        page.bleed
+    } else {
+        [0.0; 4]
+    };
+    let [bt, br, bb, bl] = bleed;
+    let slug = |b: f64| {
+        if opts.any_marks() {
+            b + marks::SLUG
+        } else {
+            b
+        }
+    };
+    let (ox, oy, ex, ey) = (slug(bl), slug(bb), slug(br), slug(bt));
+    Geometry {
+        ox,
+        oy,
+        media_w: page.width + ox + ex,
+        media_h: page.height + oy + ey,
+        bleed,
+    }
+}
+
+/// Civil date and time (UTC) from Unix seconds.
+fn civil(ts: i64) -> (u16, u8, u8, u8, u8, u8) {
+    let days = ts.div_euclid(86_400);
+    let secs = ts.rem_euclid(86_400);
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (
+        y.clamp(0, 9999) as u16,
+        m as u8,
+        d as u8,
+        (secs / 3600) as u8,
+        (secs / 60 % 60) as u8,
+        (secs % 60) as u8,
+    )
+}
+
 /// Write `layout` as a PDF and return the bytes (no images).
 pub fn export(layout: &LayoutResult, book: &FontBook, opts: &PdfOptions) -> Vec<u8> {
-    export_with(layout, book, &[], opts)
+    write(layout, book, &[], None, opts)
 }
 
 /// Write `layout` as a PDF, embedding images from `assets`.
@@ -155,7 +318,55 @@ pub fn export_with(
     assets: &[Asset],
     opts: &PdfOptions,
 ) -> Vec<u8> {
+    write(layout, book, assets, None, opts)
+}
+
+/// Write `layout` of `doc` as a PDF: images from the document's assets, and,
+/// when `opts.tagged`, a structure tree with the blocks' roles and alt text.
+pub fn export_document(
+    doc: &Document,
+    layout: &LayoutResult,
+    book: &FontBook,
+    opts: &PdfOptions,
+) -> Vec<u8> {
+    write(layout, book, &doc.assets, Some(doc), opts)
+}
+
+fn collect_glyphs(used: &mut UsedGlyphs, run: &GlyphRun) {
+    let map = used.entry(run.font).or_default();
+    let text = &run.shaped.text;
+    let gs = &run.shaped.glyphs;
+    for (i, g) in gs.iter().enumerate() {
+        let entry = map.entry(g.id).or_default();
+        if !entry.is_empty() {
+            continue;
+        }
+        let start = g.cluster as usize;
+        let end = gs[i + 1..]
+            .iter()
+            .map(|n| n.cluster as usize)
+            .find(|&c| c > start)
+            .unwrap_or(text.len());
+        if start < end {
+            if let Some(t) = text.get(start..end) {
+                *entry = t.to_string();
+            }
+        }
+    }
+}
+
+fn write(
+    layout: &LayoutResult,
+    book: &FontBook,
+    assets: &[Asset],
+    doc: Option<&Document>,
+    opts: &PdfOptions,
+) -> Vec<u8> {
+    let x4 = opts.standard == PdfStandard::X4;
     let mut pdf = Pdf::new();
+    if x4 {
+        pdf.set_version(1, 6);
+    }
     let mut ids = Ids(0);
     let catalog = ids.next();
     let tree = ids.next();
@@ -168,105 +379,76 @@ pub fn export_with(
     let pages =
         &layout.pages[first.min(layout.pages.len())..last.max(first).min(layout.pages.len())];
 
-    // Which fonts are used, and the text behind each glyph (for ToUnicode).
-    let mut used: BTreeMap<FontId, HashMap<u16, String>> = BTreeMap::new();
-    for page in pages {
-        for run in page.runs.iter().chain(page.folio.iter()) {
-            let map = used.entry(run.font).or_default();
-            let text = &run.shaped.text;
-            let gs = &run.shaped.glyphs;
-            for (i, g) in gs.iter().enumerate() {
-                let start = g.cluster as usize;
-                let end = gs[i + 1..]
-                    .iter()
-                    .map(|n| n.cluster as usize)
-                    .find(|&c| c > start)
-                    .unwrap_or(text.len());
-                if start < end && end <= text.len() {
-                    map.entry(g.id)
-                        .or_insert_with(|| text[start..end].to_string());
-                }
-            }
-        }
-    }
+    let timestamp = opts.timestamp.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    });
+    let when = civil(timestamp);
 
-    // Font resources.
-    let mut font_refs: HashMap<FontId, (Ref, String)> = HashMap::new();
-    for (k, (fid, glyph_text)) in used.iter().enumerate() {
-        let font = book.get(*fid);
-        let type0 = ids.next();
-        let cid = ids.next();
-        let descriptor = ids.next();
-        let file = ids.next();
-        let cmap = ids.next();
-        let base = format!(
-            "PMAA{}+{}",
-            (b'A' + k as u8) as char,
-            font.name.replace(' ', "-")
-        );
-        let scale = 1000.0 / font.units_per_em as f32;
-        let system_info = SystemInfo {
-            registry: Str(b"Adobe"),
-            ordering: Str(b"Identity"),
-            supplement: 0,
-        };
+    let mut paint = Paint {
+        cmyk: opts.cmyk().then(|| {
+            CmykConverter::new(opts.output_profile.as_deref())
+                .or_else(|_| CmykConverter::new(None))
+                .expect("generated CMYK profile is valid")
+        }),
+    };
+    // A custom profile that failed to load falls back to the generated one.
+    let custom_profile = paint
+        .cmyk
+        .as_ref()
+        .zip(opts.output_profile.as_ref())
+        .is_some_and(|(cv, p)| &cv.icc == p);
 
-        pdf.type0_font(type0)
-            .base_font(Name(base.as_bytes()))
-            .encoding_predefined(Name(b"Identity-H"))
-            .descendant_font(cid)
-            .to_unicode(cmap);
-
-        let mut c = pdf.cid_font(cid);
-        c.subtype(CidFontType::Type2)
-            .base_font(Name(base.as_bytes()))
-            .system_info(system_info)
-            .font_descriptor(descriptor)
-            .default_width(0.0)
-            .cid_to_gid_map_predefined(Name(b"Identity"));
-        c.widths().consecutive(
-            0,
-            (0..font.num_glyphs()).map(|g| font.glyph_advance(g) as f32 * scale),
-        );
-        c.finish();
-
-        let (x0, y0, x1, y1) = font.bbox();
-        let mut flags = FontFlags::SYMBOLIC;
-        if font.is_italic() {
-            flags |= FontFlags::ITALIC;
-        }
-        pdf.font_descriptor(descriptor)
-            .name(Name(base.as_bytes()))
-            .flags(flags)
-            .bbox(Rect::new(
-                x0 as f32 * scale,
-                y0 as f32 * scale,
-                x1 as f32 * scale,
-                y1 as f32 * scale,
+    // Page information lines for the slug, shaped in a font the document uses.
+    let info_font: Option<FontId> = pages
+        .iter()
+        .flat_map(|p| p.runs.iter().chain(p.folio.iter()))
+        .map(|r| r.font)
+        .next()
+        .or_else(|| book.iter().map(|(id, _)| id).next());
+    let mark_runs: Vec<Option<GlyphRun>> = pages
+        .iter()
+        .map(|page| {
+            let font = info_font.filter(|_| opts.page_info)?;
+            let g = geometry(page, opts);
+            let name = if opts.file_name.is_empty() {
+                &opts.title
+            } else {
+                &opts.file_name
+            };
+            let text = format!(
+                "{name}    Page {}    {:04}-{:02}-{:02} {:02}:{:02} UTC",
+                page.index + 1,
+                when.0,
+                when.1,
+                when.2,
+                when.3,
+                when.4
+            );
+            Some(marks::info_run(
+                page,
+                &g,
+                font,
+                book.shape(font, &text),
+                book,
             ))
-            .italic_angle(font.italic_angle())
-            .ascent(font.ascender as f32 * scale)
-            .descent(font.descender as f32 * scale)
-            .cap_height(font.cap_height as f32 * scale)
-            .stem_v(80.0)
-            .font_file2(file);
+        })
+        .collect();
 
-        pdf.stream(file, font.data)
-            .pair(Name(b"Length1"), font.data.len() as i32);
-
-        let mut um = UnicodeCmap::new(Name(b"Custom"), system_info);
-        let mut sorted: Vec<_> = glyph_text.iter().collect();
-        sorted.sort_by_key(|(g, _)| **g);
-        for (g, t) in sorted {
-            um.pair_with_multiple(*g, t.chars());
+    // Which glyphs are used, and the text behind each (for ToUnicode).
+    let mut used: UsedGlyphs = BTreeMap::new();
+    for (page, extra) in pages.iter().zip(&mark_runs) {
+        for run in page.runs.iter().chain(page.folio.iter()).chain(extra) {
+            collect_glyphs(&mut used, run);
         }
-        pdf.cmap(cmap, &um.finish());
-
-        font_refs.insert(*fid, (type0, format!("F{k}")));
     }
+    let (font_refs, _font_bytes) =
+        fonts::write_fonts(&mut pdf, &mut ids, book, &used, opts.subset_fonts);
 
-    // Images, each written once.
-    let mut image_refs: HashMap<AssetId, (Ref, String)> = HashMap::new();
+    // Images, each written once. Value: (ref, name, has soft mask).
+    let mut image_refs: HashMap<AssetId, (Ref, String, bool)> = HashMap::new();
     for page in pages {
         for im in &page.images {
             if image_refs.contains_key(&im.asset) {
@@ -275,12 +457,13 @@ pub fn export_with(
             let Some(data) = assets
                 .iter()
                 .find(|a| a.id == im.asset)
-                .and_then(prepare_image)
+                .and_then(|a| prepare_image(a, paint.cmyk.is_some()))
             else {
                 continue;
             };
             let id = ids.next();
             let name = format!("Im{}", image_refs.len());
+            let mut masked = false;
             match data {
                 ImageData::Jpeg {
                     bytes,
@@ -298,6 +481,7 @@ pub fn export_with(
                     }
                 }
                 ImageData::Raw { rgb, alpha, w, h } => {
+                    masked = alpha.is_some();
                     let mask = alpha.map(|a| {
                         let mid = ids.next();
                         let data = deflate(&a).unwrap_or(a);
@@ -308,46 +492,54 @@ pub fn export_with(
                         m.finish();
                         mid
                     });
-                    let data = miniz_oxide::deflate::compress_to_vec_zlib(&rgb, 6);
+                    let (pixels, cmyk) = match &paint.cmyk {
+                        Some(cv) => (cv.pixels(&rgb), true),
+                        None => (rgb, false),
+                    };
+                    let data = miniz_oxide::deflate::compress_to_vec_zlib(&pixels, 6);
                     let mut x = pdf.image_xobject(id, &data);
                     x.width(w as i32).height(h as i32).bits_per_component(8);
                     x.filter(Filter::FlateDecode);
-                    x.color_space().device_rgb();
+                    if cmyk {
+                        x.color_space().device_cmyk();
+                    } else {
+                        x.color_space().device_rgb();
+                    }
                     if let Some(m) = mask {
                         x.s_mask(m);
                     }
                 }
             }
-            image_refs.insert(im.asset, (id, name));
+            image_refs.insert(im.asset, (id, name, masked));
         }
     }
+
+    // Registration colour for printer's marks: a separation on every plate.
+    let all_cs = opts.any_marks().then(|| ids.next());
+    if let Some(cs) = all_cs {
+        let mut sep = pdf.color_space(cs).separation(Name(b"All"));
+        sep.alternate_color_space().device_cmyk();
+        sep.tint_exponential()
+            .domain([0.0, 1.0])
+            .c0([0.0; 4])
+            .c1([1.0; 4])
+            .n(1.0);
+    }
+
+    // Structure (tagged PDF): roles per block.
+    let mut tagger = tags::Tagger::new(opts.tagged, layout, doc);
 
     // Pages.
     let mut page_refs = Vec::with_capacity(pages.len());
     // (page ref, page height, trim origin) for bookmark destinations.
     let mut page_geo = Vec::with_capacity(pages.len());
-    for page in pages {
+    for (pi, page) in pages.iter().enumerate() {
         let page_id = ids.next();
         let content_id = ids.next();
         page_refs.push(page_id);
-
-        let [bt, br, bb, bl] = if opts.include_bleed || opts.crop_marks {
-            page.bleed
-        } else {
-            [0.0; 4]
-        };
-        let mark = if opts.crop_marks {
-            MARK_OFFSET + MARK_LEN
-        } else {
-            0.0
-        };
-        let (ox, oy) = (
-            bl.max(if opts.crop_marks { mark } else { 0.0 }),
-            bb.max(mark),
-        );
-        let (ex, ey) = (br.max(mark), bt.max(mark));
-        let media_w = page.width + ox + ex;
-        let media_h = page.height + oy + ey;
+        let g = geometry(page, opts);
+        let (ox, oy) = (g.ox, g.oy);
+        let [bt, br, bb, bl] = g.bleed;
         let trim = Rect::new(
             ox as f32,
             oy as f32,
@@ -360,26 +552,33 @@ pub fn export_with(
             (ox + page.width + br) as f32,
             (oy + page.height + bt) as f32,
         );
-        let media = Rect::new(0.0, 0.0, media_w as f32, media_h as f32);
+        let media = Rect::new(0.0, 0.0, g.media_w as f32, g.media_h as f32);
         page_geo.push((page_id, page.height, ox, oy));
+        tagger.start_page();
 
         let mut content = Content::new();
         // Move the origin to the trim box's bottom-left corner.
         content.transform([1.0, 0.0, 0.0, 1.0, ox as f32, oy as f32]);
         let ph = page.height;
-        for r in &page.rects {
-            let (cr, cg, cb) = rgb(r.color);
-            content.set_fill_rgb(cr, cg, cb);
-            content.rect(
-                r.rect.x as f32,
-                (ph - r.rect.y - r.rect.h) as f32,
-                r.rect.w as f32,
-                r.rect.h as f32,
-            );
-            content.fill_nonzero();
+        if !page.rects.is_empty() {
+            tagger.artifact(&mut content);
+            for r in &page.rects {
+                paint.fill(&mut content, r.color);
+                content.rect(
+                    r.rect.x as f32,
+                    (ph - r.rect.y - r.rect.h) as f32,
+                    r.rect.w as f32,
+                    r.rect.h as f32,
+                );
+                content.fill_nonzero();
+            }
+            tagger.end(&mut content);
         }
+        let mut transparent = false;
         for im in &page.images {
-            if let Some((_, name)) = image_refs.get(&im.asset) {
+            if let Some((_, name, masked)) = image_refs.get(&im.asset) {
+                transparent |= *masked;
+                tagger.image(&mut content, page, im);
                 content.save_state();
                 content.transform([
                     im.rect.w as f32,
@@ -391,45 +590,46 @@ pub fn export_with(
                 ]);
                 content.x_object(Name(name.as_bytes()));
                 content.restore_state();
+                tagger.end(&mut content);
             }
         }
-        let mut fill = [0u8, 0, 0];
-        content.set_fill_gray(0.0);
-        for run in page.runs.iter().chain(page.folio.iter()) {
-            if run.color != fill {
-                let (cr, cg, cb) = rgb(run.color);
-                content.set_fill_rgb(cr, cg, cb);
-                fill = run.color;
+        let mut fill: Option<[u8; 3]> = None;
+        for run in &page.runs {
+            tagger.run(&mut content, page, run);
+            if fill != Some(run.color) {
+                paint.fill(&mut content, run.color);
+                fill = Some(run.color);
             }
             write_run(&mut content, run, page.height, book, &font_refs);
         }
-        if opts.crop_marks {
-            // Trim marks in registration black, outside the bleed.
-            content.set_stroke_gray(0.0);
-            content.set_line_width(0.25);
-            let (w, h) = (page.width as f32, page.height as f32);
-            let off_x = (bl.max(0.0) + MARK_OFFSET) as f32;
-            let off_y = (bb.max(0.0) + MARK_OFFSET) as f32;
-            let len = MARK_LEN as f32 - 2.0;
-            for (x, y, sx, sy) in [
-                (0.0, 0.0, -1.0, -1.0),
-                (w, 0.0, 1.0, -1.0),
-                (0.0, h, -1.0, 1.0),
-                (w, h, 1.0, 1.0),
-            ] {
-                content.move_to(x + sx * off_x, y);
-                content.line_to(x + sx * (off_x + len), y);
-                content.move_to(x, y + sy * off_y);
-                content.line_to(x, y + sy * (off_y + len));
+        tagger.end(&mut content);
+        if !page.folio.is_empty() {
+            tagger.pagination(&mut content);
+            for run in &page.folio {
+                if fill != Some(run.color) {
+                    paint.fill(&mut content, run.color);
+                    fill = Some(run.color);
+                }
+                write_run(&mut content, run, page.height, book, &font_refs);
             }
-            content.stroke();
+            tagger.end(&mut content);
+        }
+        if opts.any_marks() {
+            tagger.artifact(&mut content);
+            marks::draw(&mut content, page, &g, opts);
+            if let Some(run) = &mark_runs[pi] {
+                marks::registration_fill(&mut content);
+                write_run(&mut content, run, page.height, book, &font_refs);
+            }
+            tagger.end(&mut content);
         }
         let bytes = content.finish();
         let compressed = deflate(&bytes);
 
-        // Link annotations.
+        // Link annotations (left out of PDF/X, which restricts annotations
+        // inside the bleed box).
         let mut annots = Vec::new();
-        for l in &page.links {
+        for l in page.links.iter().filter(|_| !x4) {
             let a = ids.next();
             let r = Rect::new(
                 (ox + l.rect.x) as f32,
@@ -457,18 +657,28 @@ pub fn export_with(
         if !annots.is_empty() {
             p.annotations(annots.iter().copied());
         }
+        if opts.tagged {
+            p.struct_parents(pi as i32)
+                .tab_order(TabOrder::StructureOrder);
+        }
+        if transparent && paint.cmyk.is_some() {
+            p.group().transparency().color_space().device_cmyk();
+        }
         let mut res = p.resources();
         let mut fonts = res.fonts();
-        for (r, name) in font_refs.values() {
-            fonts.pair(Name(name.as_bytes()), *r);
+        for f in font_refs.values() {
+            fonts.pair(Name(f.name.as_bytes()), f.type0);
         }
         fonts.finish();
         if !image_refs.is_empty() {
             let mut xo = res.x_objects();
-            for (r, name) in image_refs.values() {
+            for (r, name, _) in image_refs.values() {
                 xo.pair(Name(name.as_bytes()), *r);
             }
             xo.finish();
+        }
+        if let Some(cs) = all_cs {
+            res.color_spaces().pair(Name(b"All"), cs);
         }
         res.finish();
         p.finish();
@@ -536,6 +746,92 @@ pub fn export_with(
         o.count(top.len() as i32);
     }
 
+    let struct_root = tagger.write(&mut pdf, &mut ids, &page_refs);
+
+    // Output intent (PDF/X) with the CMYK profile.
+    let intent = match (&paint.cmyk, x4) {
+        (Some(cv), true) => {
+            let icc = ids.next();
+            let packed = deflate(&cv.icc);
+            let mut s = pdf.icc_profile(icc, packed.as_deref().unwrap_or(&cv.icc));
+            s.n(4);
+            if packed.is_some() {
+                s.filter(Filter::FlateDecode);
+            }
+            s.finish();
+            Some(icc)
+        }
+        _ => None,
+    };
+    let (condition, condition_id) = if custom_profile {
+        let name = if opts.output_condition.is_empty() {
+            "Custom CMYK".to_string()
+        } else {
+            opts.output_condition.clone()
+        };
+        (name, "Custom")
+    } else {
+        (GENERIC_CMYK_NAME.to_string(), "PM Generic CMYK")
+    };
+
+    // File identifier and XMP metadata (required by PDF/X-4).
+    let doc_id = {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        opts.title.hash(&mut h);
+        timestamp.hash(&mut h);
+        pages.len().hash(&mut h);
+        let a = Hasher::finish(&h);
+        "pm-file-id".hash(&mut h);
+        let b = Hasher::finish(&h);
+        let mut id = a.to_be_bytes().to_vec();
+        id.extend_from_slice(&b.to_be_bytes());
+        id
+    };
+    let hex: String = doc_id.iter().map(|b| format!("{b:02x}")).collect();
+    let uuid = format!(
+        "uuid:{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    );
+    let metadata = x4.then(|| {
+        let dt = xmp_writer::DateTime {
+            year: when.0,
+            month: Some(when.1),
+            day: Some(when.2),
+            hour: Some(when.3),
+            minute: Some(when.4),
+            second: Some(when.5),
+            timezone: Some(xmp_writer::Timezone::Utc),
+        };
+        let mut x = xmp_writer::XmpWriter::new();
+        x.title([(None, opts.title.as_str())]);
+        if !opts.author.is_empty() {
+            x.creator([opts.author.as_str()]);
+        }
+        if !opts.language.is_empty() {
+            x.language([xmp_writer::LangId(opts.language.as_str())]);
+        }
+        x.format("application/pdf");
+        x.create_date(dt);
+        x.modify_date(dt);
+        x.metadata_date(dt);
+        x.creator_tool("pm");
+        x.producer("pm");
+        x.trapped(false);
+        x.document_id(&uuid);
+        x.instance_id(&uuid);
+        x.version_id("1");
+        x.rendition_class(xmp_writer::RenditionClass::Default);
+        x.pdfx_version("PDF/X-4");
+        let id = ids.next();
+        let xml = x.finish(None);
+        pdf.metadata(id, xml.as_bytes());
+        id
+    });
+
     let mut cat = pdf.catalog(catalog);
     cat.pages(tree);
     if let Some(root) = outline_root {
@@ -544,21 +840,55 @@ pub fn export_with(
     if !opts.language.is_empty() {
         cat.lang(TextStr(&opts.language));
     }
+    if let Some(m) = metadata {
+        cat.metadata(m);
+    }
+    if let Some(icc) = intent {
+        let mut oi = cat.output_intents();
+        oi.push()
+            .subtype(OutputIntentSubtype::PDFX)
+            .output_condition(TextStr(&condition))
+            .output_condition_identifier(TextStr(condition_id))
+            .info(TextStr(&condition))
+            .dest_output_profile(icc);
+        oi.finish();
+    }
+    if let Some(root) = struct_root {
+        cat.pair(Name(b"StructTreeRoot"), root);
+        cat.mark_info().marked(true);
+        cat.viewer_preferences().display_doc_title(true);
+    }
     cat.finish();
     pdf.pages(tree)
         .kids(page_refs.iter().copied())
         .count(page_refs.len() as i32);
+    let date = Date::new(when.0)
+        .month(when.1)
+        .day(when.2)
+        .hour(when.3)
+        .minute(when.4)
+        .second(when.5)
+        .utc_offset_hour(0);
     let mut di = pdf.document_info(info);
-    di.title(TextStr(&opts.title)).producer(TextStr("pm"));
+    di.title(TextStr(&opts.title))
+        .producer(TextStr("pm"))
+        .creator(TextStr("pm"))
+        .creation_date(date)
+        .modified_date(date);
     if !opts.author.is_empty() {
         di.author(TextStr(&opts.author));
     }
+    if x4 {
+        di.trapped(TrappingStatus::NotTrapped);
+        di.pair(Name(b"GTS_PDFXVersion"), TextStr("PDF/X-4"));
+    }
     di.finish();
+    pdf.set_file_id((doc_id.clone(), doc_id));
     pdf.finish()
 }
 
-/// Compress a content stream (zlib format, as FlateDecode expects).
-fn deflate(bytes: &[u8]) -> Option<Vec<u8>> {
+/// Compress a stream (zlib format, as FlateDecode expects).
+pub(crate) fn deflate(bytes: &[u8]) -> Option<Vec<u8>> {
     let c = miniz_oxide::deflate::compress_to_vec_zlib(bytes, 6);
     (c.len() < bytes.len()).then_some(c)
 }
@@ -568,9 +898,9 @@ fn write_run(
     run: &GlyphRun,
     page_h: f64,
     book: &FontBook,
-    refs: &HashMap<FontId, (Ref, String)>,
+    refs: &HashMap<FontId, Embedded>,
 ) {
-    let Some((_, name)) = refs.get(&run.font) else {
+    let Some(emb) = refs.get(&run.font) else {
         return;
     };
     let font = book.get(run.font);
@@ -584,7 +914,7 @@ fn write_run(
         .any(|g| g.x_offset != 0 || g.y_offset != 0);
 
     content.begin_text();
-    content.set_font(Name(name.as_bytes()), size);
+    content.set_font(Name(emb.name.as_bytes()), size);
     if has_offsets {
         // Rare for Latin: place every glyph with its own matrix.
         let mut x = run.x;
@@ -592,7 +922,7 @@ fn write_run(
             let gx = x + g.x_offset as f64 * run.size / upem;
             let gy = baseline as f64 + g.y_offset as f64 * run.size / upem;
             content.set_text_matrix([1.0, 0.0, 0.0, 1.0, gx as f32, gy as f32]);
-            content.show(Str(&g.id.to_be_bytes()));
+            content.show(Str(&emb.cid(g.id).to_be_bytes()));
             x += g.x_advance as f64 * run.size / upem;
         }
     } else {
@@ -601,7 +931,7 @@ fn write_run(
         let mut items = tj.items();
         let mut buf: Vec<u8> = Vec::new();
         for g in &run.shaped.glyphs {
-            buf.extend_from_slice(&g.id.to_be_bytes());
+            buf.extend_from_slice(&emb.cid(g.id).to_be_bytes());
             let default = font.glyph_advance(g.id) as i32;
             if g.x_advance != default {
                 items.show(Str(&buf));
@@ -621,170 +951,6 @@ fn write_run(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use pm_layout::{layout, FlowOptions, LayoutCache};
-    use pm_model::doc::{Document, StyleSheet};
-    use pm_model::page::{find_preset, PageSetup};
-    use pm_model::units::Pt;
-    use pm_text::font::load_bundled;
-
-    fn make(preset: &str) -> (Vec<u8>, usize) {
-        let mut book = FontBook::default();
-        let fonts = load_bundled(&mut book).unwrap();
-        let src =
-            "# Hello\n\nThe quick brown fox jumps over the lazy dog. AV Wa To.\n\n".repeat(30);
-        let doc = Document::from_simple_markdown(
-            PageSetup::for_preset(&find_preset(preset).unwrap()),
-            StyleSheet::book(Pt(11.0)),
-            &src,
-        );
-        let mut cache = LayoutCache::default();
-        let r = layout(&doc, &book, &fonts, &mut cache, &FlowOptions::default());
-        (export(&r, &book, &PdfOptions::default()), r.pages.len())
-    }
-
-    #[test]
-    fn writes_a_well_formed_pdf() {
-        let (bytes, pages) = make("A5");
-        assert!(bytes.starts_with(b"%PDF-"));
-        assert!(bytes.ends_with(b"%%EOF") || bytes.ends_with(b"%%EOF\n"));
-        let s = String::from_utf8_lossy(&bytes);
-        assert_eq!(
-            s.matches("/Type /Page\n").count() + s.matches("/Type /Page ").count(),
-            pages.max(1).min(pages)
-        );
-        assert!(s.contains("/FontFile2"));
-        assert!(s.contains("/ToUnicode"));
-    }
-
-    #[test]
-    fn page_boxes_are_exact() {
-        // 6 × 9 in with 0.125 in bleed: trim 432 × 648 pt, media 450 × 666 pt.
-        let (bytes, _) = make("6 × 9 in");
-        let s = String::from_utf8_lossy(&bytes);
-        assert!(
-            s.contains("/TrimBox [9 9 441 657]"),
-            "{}",
-            &s[..s.len().min(2000)]
-        );
-        assert!(s.contains("/MediaBox [0 0 450 666]"));
-    }
-
-    /// TEST-05: the exported PDF, rasterised by an independent PDF renderer
-    /// (hayro), matches our own screen renderer pixel for pixel (within AA noise).
-    #[test]
-    fn pdf_matches_screen_render() {
-        use hayro::hayro_interpret::InterpreterSettings;
-        use hayro::hayro_syntax::Pdf as HPdf;
-        use hayro::vello_cpu::color::palette::css::WHITE;
-        use hayro::{render, PixmapSettings, RenderCache, RenderSettings};
-
-        let mut book = FontBook::default();
-        let fonts = load_bundled(&mut book).unwrap();
-        let src = include_str!("../../../assets/samples/welcome.md");
-        let doc = Document::from_simple_markdown(
-            // Letter is a whole number of points, so both rasterisers agree on the
-            // pixel grid exactly (A5 would differ by a sub-pixel rounding shift).
-            PageSetup::for_preset(&find_preset("Letter").unwrap()),
-            StyleSheet::book(Pt(10.5)),
-            src,
-        );
-        let r = layout(
-            &doc,
-            &book,
-            &fonts,
-            &mut LayoutCache::default(),
-            &FlowOptions::default(),
-        );
-        let bytes = export(
-            &r,
-            &book,
-            &PdfOptions {
-                title: "t".into(),
-                include_bleed: false,
-                ..PdfOptions::default()
-            },
-        );
-
-        let pdf = HPdf::new(bytes).expect("hayro parses our PDF");
-        let pages = pdf.pages();
-        assert_eq!(pages.len(), r.pages.len());
-        let scale = 2.0f32;
-        let cache = RenderCache::new();
-        let theirs = render(
-            &pages[0],
-            &cache,
-            &InterpreterSettings::default(),
-            &RenderSettings::default(),
-            &PixmapSettings {
-                x_scale: scale,
-                y_scale: scale,
-                bg_color: WHITE,
-            },
-        );
-        let ours = pm_render::render_page(
-            &r.pages[0],
-            &book,
-            &mut pm_render::GlyphCache::default(),
-            scale,
-            pm_render::Ink([0, 0, 0, 255]),
-        )
-        .unwrap();
-        // Sizes may differ by one pixel from rounding (595.28 pt × 2 = 1190.55 px).
-        let (wa, ha) = (theirs.width() as usize, theirs.height() as usize);
-        let (wb, hb) = (ours.width() as usize, ours.height() as usize);
-        assert!(
-            wa.abs_diff(wb) <= 1 && ha.abs_diff(hb) <= 1,
-            "{wa}x{ha} vs {wb}x{hb}"
-        );
-
-        if let Ok(dir) = std::env::var("PM_DUMP") {
-            let _ = std::fs::write(format!("{dir}/pdf.png"), theirs.clone().into_png().unwrap());
-            let _ = ours.save_png(format!("{dir}/screen.png"));
-        }
-        let a = theirs.data_as_u8_slice();
-        let b = ours.data();
-        // Two different anti-aliasing rasterisers never agree pixel for pixel, so
-        // compare 4×4 block averages: a misplaced glyph or a wrong font still shows
-        // up, edge-coverage noise does not.
-        let (w, h) = (wa.min(wb), ha.min(hb));
-        let block = |buf: &[u8], stride: usize, bx: usize, by: usize| -> i32 {
-            let mut sum = 0i32;
-            for y in by * 4..by * 4 + 4 {
-                for x in bx * 4..bx * 4 + 4 {
-                    sum += buf[(y * stride + x) * 4] as i32;
-                }
-            }
-            sum / 16
-        };
-        let mut ink_a = 0usize;
-        let mut differ = 0usize;
-        for by in 0..h / 4 {
-            for bx in 0..w / 4 {
-                let ga = block(a, wa, bx, by);
-                let gb = block(b, wb, bx, by);
-                if ga < 230 {
-                    ink_a += 1;
-                }
-                if (ga - gb).abs() > 48 {
-                    differ += 1;
-                }
-            }
-        }
-        assert!(
-            ink_a > 2_000,
-            "PDF render shows text ({ink_a} inked blocks)"
-        );
-        let ratio = differ as f64 / ink_a as f64;
-        eprintln!(
-            "screen vs PDF: {differ} of {ink_a} inked blocks differ ({:.3}%)",
-            ratio * 100.0
-        );
-        assert!(
-            ratio < 0.02,
-            "screen and PDF differ on {:.2}% of inked blocks",
-            ratio * 100.0
-        );
-    }
-}
+mod tests;
+#[cfg(test)]
+mod tests_print;

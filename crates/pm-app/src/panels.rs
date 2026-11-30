@@ -654,13 +654,13 @@ impl App {
                         match d.preset {
                             0 => "Trimmed pages, bookmarks and live links — for reading on screen.",
                             1 => "Trimmed pages for your own printer.",
-                            _ => "Bleed and crop marks for a commercial printer (RGB; PDF/X-4 CMYK arrives in v1.0).",
+                            _ => "PDF/X-4 in CMYK with bleed and printer's marks, for a commercial printer.",
                         },
                         &pal,
                     );
                     ui.add_space(8.0);
                     ui.checkbox(&mut d.bleed, "Include bleed");
-                    ui.checkbox(&mut d.crop_marks, "Crop marks");
+                    ui.checkbox(&mut d.crop_marks, "Printer's marks");
                     ui.checkbox(&mut d.all_pages, "All pages");
                     if !d.all_pages {
                         let n = self.layout.pages.len().max(1);
