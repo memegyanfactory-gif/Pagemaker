@@ -1,0 +1,20 @@
+[package]
+name = "pm-eval"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+pm-model.workspace = true
+pm-text.workspace = true
+pm-layout.workspace = true
+pm-pdf.workspace = true
+pm-import.workspace = true
+pm-pdfin.workspace = true
+# Both already in the workspace (licence-audited in docs/licenses.md).
+zip = { version = "2", default-features = false, features = ["deflate"] }
+png = "0.18"
