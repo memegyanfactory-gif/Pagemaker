@@ -7,7 +7,7 @@ use eframe::egui::{
 };
 use pm_model::doc::Role;
 
-use crate::app::App;
+use crate::app::{App, Fmt};
 use crate::canvas::Tool;
 use crate::theme;
 use crate::widgets::*;
@@ -198,6 +198,12 @@ impl App {
                         {
                             self.canvas.zoom_by(0.8, view);
                         }
+                        ui.separator();
+                        ui.checkbox(&mut self.canvas.preview, "Preview  (W)");
+                        ui.checkbox(&mut self.canvas.show_rulers, "Rulers");
+                        if !self.canvas.guides.is_empty() && ui.button("Clear guides").clicked() {
+                            self.canvas.guides.clear();
+                        }
                     });
                 if let Some(job) = &self.job {
                     ui.add_space(6.0);
@@ -216,12 +222,16 @@ impl App {
     pub(crate) fn left_panel(&mut self, ui: &mut Ui) {
         let pal = *self.palette();
         ui.add_space(10.0);
-        if let Some(t) = tabs(ui, &["Pages", "Outline"], self.left_tab, &pal) {
+        if let Some(t) = tabs(ui, &["Pages", "Outline", "History"], self.left_tab, &pal) {
             self.left_tab = t;
         }
         ui.add_space(8.0);
         if self.left_tab == 1 {
             self.outline_list(ui);
+            return;
+        }
+        if self.left_tab == 2 {
+            self.history_list(ui);
             return;
         }
         hint(ui, &format!("{} pages", self.layout.pages.len()), &pal);
@@ -340,6 +350,64 @@ impl App {
                     self.canvas.current_page = p;
                 }
             });
+    }
+
+    /// History panel (UI-10): every step; click one to go back to just before it.
+    fn history_list(&mut self, ui: &mut Ui) {
+        let pal = *self.palette();
+        let labels: Vec<String> = self.history.labels().map(str::to_string).collect();
+        if labels.is_empty() {
+            hint(
+                ui,
+                "Every change you make appears here. Click a step to go back to just before it.",
+                &pal,
+            );
+            return;
+        }
+        let mut go = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                let (r, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+                ui.painter().text(
+                    pos2(r.min.x + 6.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Opened",
+                    egui::FontId::proportional(11.5),
+                    pal.muted,
+                );
+                for (i, l) in labels.iter().enumerate() {
+                    let last = i + 1 == labels.len();
+                    let (r, resp) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::click());
+                    if last {
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(5), pal.accent_soft);
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(r, CornerRadius::same(5), pal.hover);
+                    }
+                    ui.painter().text(
+                        pos2(r.min.x + 6.0, r.center().y),
+                        Align2::LEFT_CENTER,
+                        l,
+                        egui::FontId::proportional(11.5),
+                        if last { pal.accent } else { pal.text },
+                    );
+                    let resp = resp.on_hover_text("Go back to before this step");
+                    if resp.clicked() {
+                        go = Some(i);
+                    }
+                }
+            });
+        if self.history.can_redo() {
+            hint(ui, "Ctrl Shift Z re-does undone steps.", &pal);
+        }
+        if let Some(i) = go {
+            self.undo_to(i);
+        }
     }
 
     fn outline_list(&mut self, ui: &mut Ui) {
@@ -535,11 +603,27 @@ impl App {
         let Some(r) = self.canvas.screen_rect(page, area) else {
             return;
         };
-        let role = self.doc.block(edit.block).map(|b| b.role);
-        let width = r.width().clamp(260.0, 640.0);
+        let block = edit.block;
+        let role = self.doc.block(block).map(|b| b.role);
+        let runs = self
+            .doc
+            .block(block)
+            .map(|b| b.runs.clone())
+            .unwrap_or_default();
+        let char_styles: Vec<String> = self
+            .doc
+            .styles
+            .char_styles
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let width = r.width().clamp(280.0, 640.0);
         let pos = pos2(r.min.x, r.max.y + 8.0);
         let mut buffer = edit.buffer.clone();
+        let sel = edit.selection;
+        let mut new_sel = sel;
         let mut done = false;
+        let mut action: Option<Fmt> = None;
         egui::Area::new(egui::Id::unique("text-editor"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
@@ -558,43 +642,179 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(width);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(role.map(|r| r.label()).unwrap_or_default())
-                                    .small()
-                                    .color(pal.muted),
-                            );
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let has_sel = sel.is_some_and(|(a, b)| a != b);
+                            let on = |pred: fn(&pm_model::doc::Run) -> bool| {
+                                sel.is_some_and(|(a, b)| {
+                                    a != b && pm_model::edit::range_all(&runs, a, b, pred)
+                                })
+                            };
+                            let buttons = [
+                                ("B", "Bold  Ctrl B", Fmt::Bold, on(|r| r.emphasis.bold)),
+                                (
+                                    "I",
+                                    "Italic  Ctrl I",
+                                    Fmt::Italic,
+                                    on(|r| r.emphasis.italic),
+                                ),
+                                (
+                                    "U",
+                                    "Underline  Ctrl U",
+                                    Fmt::Underline,
+                                    on(|r| r.emphasis.underline),
+                                ),
+                                ("S", "Strikethrough", Fmt::Strike, on(|r| r.emphasis.strike)),
+                                (
+                                    "x²",
+                                    "Superscript",
+                                    Fmt::Super,
+                                    on(|r| r.emphasis.superscript),
+                                ),
+                            ];
+                            for (label, tip, f, active) in buttons {
+                                let mut text = RichText::new(label).font(theme::medium(12.0));
+                                match f {
+                                    Fmt::Italic => text = text.italics(),
+                                    Fmt::Underline => text = text.underline(),
+                                    Fmt::Strike => text = text.strikethrough(),
+                                    _ => {}
+                                }
+                                let b = egui::Button::new(text.color(if active {
+                                    pal.accent
+                                } else {
+                                    pal.text
+                                }))
+                                .fill(if active {
+                                    pal.accent_soft
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .min_size(vec2(26.0, 24.0));
+                                if ui.add_enabled(has_sel, b).on_hover_text(tip).clicked() {
+                                    action = Some(f);
+                                }
+                            }
+                            if !char_styles.is_empty() {
+                                ui.add_space(6.0);
+                                egui::ComboBox::from_id_salt("char-style")
+                                    .width(120.0)
+                                    .selected_text(RichText::new("Character style").small())
+                                    .show_ui(ui, |ui| {
+                                        if ui.selectable_label(false, "None").clicked() {
+                                            action = Some(Fmt::CharStyle(None));
+                                        }
+                                        for n in &char_styles {
+                                            if ui.selectable_label(false, n).clicked() {
+                                                action = Some(Fmt::CharStyle(Some(n.clone())));
+                                            }
+                                        }
+                                    });
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Done").clicked() {
+                                if ui.small_button("Done").on_hover_text("Esc").clicked() {
                                     done = true;
                                 }
-                                ui.label(
-                                    RichText::new("Esc to finish · Enter splits paragraphs")
-                                        .small()
-                                        .color(pal.faint),
-                                );
                             });
                         });
+                        ui.add_space(2.0);
                         let font = if role == Some(Role::Code) {
-                            egui::TextStyle::Monospace
+                            egui::FontId::monospace(12.0)
                         } else {
-                            egui::TextStyle::Body
+                            egui::FontId::proportional(13.0)
                         };
-                        let resp = ui.add(
-                            egui::TextEdit::multiline(&mut buffer)
-                                .desired_width(width)
-                                .desired_rows(3)
-                                .font(font)
-                                .frame(egui::Frame::NONE),
-                        );
+                        // Show the formatting in the editor while the text matches the runs.
+                        let layout_runs = runs.clone();
+                        let text_color = pal.text;
+                        let mut layouter =
+                            move |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
+                                let text = text.as_str();
+                                let mut job = egui::text::LayoutJob::default();
+                                let plain: String =
+                                    layout_runs.iter().map(|r| r.text.as_str()).collect();
+                                let base = egui::TextFormat {
+                                    font_id: font.clone(),
+                                    color: text_color,
+                                    ..Default::default()
+                                };
+                                if plain == text {
+                                    for r in &layout_runs {
+                                        if r.text.is_empty() {
+                                            continue;
+                                        }
+                                        let mut f = base.clone();
+                                        if r.emphasis.bold {
+                                            f.font_id = theme::medium(font.size);
+                                        }
+                                        f.italics = r.emphasis.italic;
+                                        if r.emphasis.underline || r.link.is_some() {
+                                            f.underline = Stroke::new(1.0, text_color);
+                                        }
+                                        if r.emphasis.strike {
+                                            f.strikethrough = Stroke::new(1.0, text_color);
+                                        }
+                                        if r.emphasis.superscript {
+                                            f.valign = Align::TOP;
+                                            f.font_id.size *= 0.75;
+                                        }
+                                        job.append(&r.text, 0.0, f);
+                                    }
+                                } else {
+                                    job.append(text, 0.0, base);
+                                }
+                                job.wrap.max_width = wrap;
+                                ui.fonts_mut(|f| f.layout_job(job))
+                            };
+                        let out = egui::TextEdit::multiline(&mut buffer)
+                            .desired_width(width)
+                            .desired_rows(3)
+                            .frame(egui::Frame::NONE)
+                            .layouter(&mut layouter)
+                            .show(ui);
+                        if let Some(cr) = out.cursor_range {
+                            let to_byte = |ci: usize| {
+                                buffer
+                                    .char_indices()
+                                    .nth(ci)
+                                    .map(|(b, _)| b)
+                                    .unwrap_or(buffer.len())
+                            };
+                            let (a, b) =
+                                (to_byte(cr.primary.index.0), to_byte(cr.secondary.index.0));
+                            new_sel = Some((a.min(b), a.max(b)));
+                        }
+                        let resp = out.response;
                         if !resp.has_focus() && !resp.lost_focus() {
                             resp.request_focus();
+                        }
+                        if resp.has_focus() {
+                            let (b, i, u) = ui.input(|inp| {
+                                let c = inp.modifiers.command;
+                                (
+                                    c && inp.key_pressed(egui::Key::B),
+                                    c && inp.key_pressed(egui::Key::I),
+                                    c && inp.key_pressed(egui::Key::U),
+                                )
+                            });
+                            if b {
+                                action = Some(Fmt::Bold);
+                            } else if i {
+                                action = Some(Fmt::Italic);
+                            } else if u {
+                                action = Some(Fmt::Underline);
+                            }
                         }
                     });
             });
         if let Some(e) = &mut self.editing {
+            e.selection = new_sel;
             if e.buffer != buffer {
                 e.buffer = buffer;
                 self.update_edit();
+            }
+        }
+        if let (Some(f), Some((a, b))) = (action, new_sel.or(sel)) {
+            if a != b {
+                self.format_selection(block, a, b, f);
             }
         }
         if done {

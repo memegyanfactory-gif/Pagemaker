@@ -288,3 +288,89 @@ Text with a note.[^1]
     assert_eq!(back.doc.stories, app.doc.stories);
     shot(&mut h, "12-md-imported");
 }
+
+#[test]
+fn bold_on_selection_and_char_style() {
+    let mut h = harness();
+    open_sample(&mut h);
+    let (id, p) = block_point(&h, Role::Paragraph);
+    click_at(&mut h, p, true);
+    // Bold the first word ("Before").
+    h.state_mut()
+        .format_selection(id, 0, 6, crate::app::Fmt::Bold);
+    h.run_steps(3);
+    let runs = h.state().doc.block(id).unwrap().runs.clone();
+    assert_eq!(runs[0].text, "Before");
+    assert!(runs[0].emphasis.bold);
+    assert!(!runs[1].emphasis.bold);
+    // The bold word is set in the bold face on the page.
+    let bold = h.state().fonts.serif.bold;
+    assert!(h.state().layout.pages[0]
+        .runs
+        .iter()
+        .any(|g| g.font == bold && "Before".starts_with(g.shaped.text.as_str())));
+    shot(&mut h, "13-bold");
+    // Character style: create one and apply it.
+    h.state_mut().right_tab = 1;
+    h.run_steps(3);
+    h.get_by_label("New character style").click();
+    h.run_steps(3);
+    assert_eq!(h.state().doc.styles.char_styles.len(), 1);
+    h.state_mut().format_selection(
+        id,
+        7,
+        15,
+        crate::app::Fmt::CharStyle(Some("Character 1".into())),
+    );
+    h.run_steps(3);
+    let runs = h.state().doc.block(id).unwrap().runs.clone();
+    assert!(runs
+        .iter()
+        .any(|r| r.char_style.as_deref() == Some("Character 1")));
+    shot(&mut h, "14-char-styles");
+    // History lists the steps; going back removes bold and the style.
+    h.state_mut().left_tab = 2;
+    h.run_steps(3);
+    assert!(h.get_all_by_label("Bold").count() >= 1);
+    shot(&mut h, "15-history");
+    h.state_mut().undo_to(0);
+    h.run_steps(3);
+    let runs = h.state().doc.block(id).unwrap().runs.clone();
+    assert!(runs
+        .iter()
+        .all(|r| !r.emphasis.bold && r.char_style.is_none()));
+}
+
+#[test]
+fn preview_guides_and_custom_preset() {
+    let mut h = harness();
+    open_sample(&mut h);
+    h.state_mut().canvas.guides.push(crate::canvas::Guide {
+        vertical: true,
+        pos: 100.0,
+    });
+    h.run_steps(3);
+    shot(&mut h, "16-rulers-guides");
+    key(&mut h, Key::W, Modifiers::NONE);
+    assert!(h.state().canvas.preview);
+    shot(&mut h, "17-preview");
+    key(&mut h, Key::W, Modifiers::NONE);
+    assert!(!h.state().canvas.preview);
+    // Custom size, saved as a preset.
+    {
+        let app = h.state_mut();
+        let mut s = app.doc.setup.clone();
+        s.size =
+            pm_model::page::PageSize::new(pm_model::units::Pt(400.0), pm_model::units::Pt(500.0))
+                .unwrap();
+        app.set_setup("Page size", "page-size", s);
+        app.preset_name = "Zine".into();
+        app.save_custom_preset();
+    }
+    h.run_steps(3);
+    assert!(h
+        .state()
+        .presets
+        .iter()
+        .any(|p| p.group == "Custom" && p.name == "Zine"));
+}

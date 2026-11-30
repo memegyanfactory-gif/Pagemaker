@@ -51,7 +51,17 @@ pub fn field(ui: &mut Ui, label: &str, value: &mut f64, unit: Unit, width: f32) 
             .range(0.0..=5080.0)
             .max_decimals(decimals)
             .prefix(format!("{label}  "))
-            .suffix(format!(" {unit}")),
+            .suffix(format!(" {unit}"))
+            // Type any unit: "6in", "148 mm", "36p0", "2cm" (PAGE-04).
+            .custom_parser(move |t| {
+                let t = t.trim();
+                if let Ok(v) = t.parse::<f64>() {
+                    return Some(v);
+                }
+                pm_model::units::parse_length(t, unit)
+                    .ok()
+                    .map(|p| unit.from_pt(p))
+            }),
     )
 }
 

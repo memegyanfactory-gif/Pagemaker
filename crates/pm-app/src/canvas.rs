@@ -69,6 +69,15 @@ pub struct Canvas {
     pub scroll_to_page: Option<usize>,
     pub show_guides: bool,
     pub tool: Tool,
+    /// Preview: no guides, frames or highlights (UI-12).
+    pub preview: bool,
+    /// Rulers along the top and left (UI-09).
+    pub show_rulers: bool,
+    /// Unit shown on the rulers.
+    pub unit: pm_model::units::Unit,
+    /// Ruler guides in page coordinates, shared by every page.
+    pub guides: Vec<Guide>,
+    dragging_guide: Option<usize>,
     pub current_page: usize,
     textures: HashMap<usize, PageTexture>,
     glyphs: GlyphCache,
@@ -91,6 +100,11 @@ impl Default for Canvas {
             scroll_to_page: None,
             show_guides: true,
             tool: Tool::Select,
+            preview: false,
+            show_rulers: true,
+            unit: pm_model::units::Unit::Mm,
+            guides: Vec::new(),
+            dragging_guide: None,
             current_page: 0,
             textures: HashMap::new(),
             glyphs: GlyphCache::default(),
@@ -376,7 +390,21 @@ impl Canvas {
                 painter.image(t.texture.id(), page_rect, uv, Color32::WHITE);
             }
 
-            if self.show_guides {
+            if self.show_guides && !self.preview {
+                for g in &self.guides {
+                    let s = Stroke::new(1.0, pal.accent.gamma_multiply(0.8));
+                    if g.vertical {
+                        let x = page_rect.min.x + g.pos as f32 * self.zoom;
+                        painter
+                            .line_segment([pos2(x, page_rect.min.y), pos2(x, page_rect.max.y)], s);
+                    } else {
+                        let y = page_rect.min.y + g.pos as f32 * self.zoom;
+                        painter
+                            .line_segment([pos2(page_rect.min.x, y), pos2(page_rect.max.x, y)], s);
+                    }
+                }
+            }
+            if self.show_guides && !self.preview {
                 draw_guides(&painter, page, page_rect, self.zoom, pal);
             }
             // Selection, hover and review highlights.
@@ -391,7 +419,7 @@ impl Canvas {
                 let d = (h - page_rect.min) / self.zoom;
                 (d.x as f64, d.y as f64)
             });
-            for a in &page.blocks {
+            for a in page.blocks.iter().filter(|_| !self.preview) {
                 let r = to(a.rect);
                 if overlay.flagged.contains(&a.block) {
                     painter.rect_filled(
@@ -433,6 +461,10 @@ impl Canvas {
             ui.ctx().request_repaint();
         }
 
+        if self.show_rulers && !self.preview {
+            self.rulers(ui, rect, origin, layout, pal);
+        }
+
         // Clicks select blocks (Select and Text tools); panning gestures do not.
         if !panning && self.tool != Tool::Hand {
             if let Some(p) = resp.interact_pointer_pos() {
@@ -456,6 +488,169 @@ impl Canvas {
         }
         out
     }
+}
+
+/// A ruler guide (UI-09): a vertical or horizontal line at `pos` points from
+/// the page's top-left trim corner.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Guide {
+    pub vertical: bool,
+    pub pos: f64,
+}
+
+const RULER: f32 = 18.0;
+
+impl Canvas {
+    /// Rulers along the top and left edges, measured from the top-left corner of
+    /// the page in view; drag from a ruler to create a guide, drag a guide back
+    /// onto a ruler to remove it.
+    fn rulers(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: Rect,
+        origin: Pos2,
+        layout: &LayoutResult,
+        pal: &Palette,
+    ) {
+        let Some(page_pos) = self.placements.get(self.current_page).copied() else {
+            return;
+        };
+        let page_tl = self.to_screen(origin, page_pos);
+        let painter = ui.painter_at(rect);
+        let top = Rect::from_min_size(rect.min, vec2(rect.width(), RULER));
+        let left = Rect::from_min_size(rect.min, vec2(RULER, rect.height()));
+        for r in [top, left] {
+            painter.rect_filled(r, CornerRadius::ZERO, pal.panel);
+        }
+        painter.line_segment(
+            [top.left_bottom(), top.right_bottom()],
+            Stroke::new(1.0, pal.border),
+        );
+        painter.line_segment(
+            [left.right_top(), left.right_bottom()],
+            Stroke::new(1.0, pal.border),
+        );
+        // Tick spacing: a "nice" step in the ruler unit, at least ~60 px apart.
+        let unit = self.unit;
+        let unit_pt = unit.to_pt(1.0).0 as f32;
+        let px_per_unit = unit_pt * self.zoom;
+        let mut step = 1.0f32;
+        for s in [
+            0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 500.0, 1000.0,
+        ] {
+            step = s;
+            if s * px_per_unit >= 60.0 {
+                break;
+            }
+        }
+        let minor = step / 5.0;
+        let font = FontId::proportional(9.0);
+        let text = pal.muted;
+        let tick = Stroke::new(1.0, pal.faint);
+        // Horizontal ruler.
+        let start = ((top.min.x + RULER - page_tl.x) / px_per_unit / minor).floor() as i64;
+        let end = ((top.max.x - page_tl.x) / px_per_unit / minor).ceil() as i64;
+        for k in start..=end {
+            let v = k as f32 * minor;
+            let x = page_tl.x + v * px_per_unit;
+            if x < top.min.x + RULER {
+                continue;
+            }
+            let major = k % 5 == 0;
+            let h = if major { RULER * 0.6 } else { RULER * 0.25 };
+            painter.line_segment([pos2(x, top.max.y - h), pos2(x, top.max.y)], tick);
+            if major {
+                painter.text(
+                    pos2(x + 2.0, top.min.y + 1.0),
+                    Align2::LEFT_TOP,
+                    trim_num(v),
+                    font.clone(),
+                    text,
+                );
+            }
+        }
+        // Vertical ruler.
+        let start = ((left.min.y + RULER - page_tl.y) / px_per_unit / minor).floor() as i64;
+        let end = ((left.max.y - page_tl.y) / px_per_unit / minor).ceil() as i64;
+        for k in start..=end {
+            let v = k as f32 * minor;
+            let y = page_tl.y + v * px_per_unit;
+            if y < left.min.y + RULER {
+                continue;
+            }
+            let major = k % 5 == 0;
+            let w = if major { RULER * 0.6 } else { RULER * 0.25 };
+            painter.line_segment([pos2(left.max.x - w, y), pos2(left.max.x, y)], tick);
+            if major {
+                painter.text(
+                    pos2(left.min.x + 2.0, y + 2.0),
+                    Align2::LEFT_TOP,
+                    trim_num(v),
+                    font.clone(),
+                    text,
+                );
+            }
+        }
+        painter.rect_filled(
+            Rect::from_min_size(rect.min, vec2(RULER, RULER)),
+            CornerRadius::ZERO,
+            pal.panel,
+        );
+        painter.text(
+            rect.min + vec2(RULER / 2.0, RULER / 2.0),
+            Align2::CENTER_CENTER,
+            unit.to_string(),
+            FontId::proportional(8.0),
+            text,
+        );
+
+        // Guides: create by dragging out of a ruler.
+        let doc_at = |p: Pos2| ((p.x - page_tl.x) / self.zoom, (p.y - page_tl.y) / self.zoom);
+        for (r, vertical) in [(top, false), (left, true)] {
+            let id = ui.scope_id().with(("ruler", vertical));
+            let resp = ui.interact(r, id, Sense::drag());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(if vertical {
+                    egui::CursorIcon::ResizeHorizontal
+                } else {
+                    egui::CursorIcon::ResizeVertical
+                });
+            }
+            if resp.drag_started() {
+                self.guides.push(Guide { vertical, pos: 0.0 });
+                self.dragging_guide = Some(self.guides.len() - 1);
+            }
+        }
+        if let Some(i) = self.dragging_guide {
+            let (down, pos) =
+                ui.input(|inp| (inp.pointer.primary_down(), inp.pointer.interact_pos()));
+            if let (Some(p), Some(g)) = (pos, self.guides.get_mut(i)) {
+                let (x, y) = doc_at(p);
+                g.pos = if g.vertical { x as f64 } else { y as f64 };
+                let s = Stroke::new(1.0, pal.accent);
+                if g.vertical {
+                    painter.line_segment([pos2(p.x, rect.min.y), pos2(p.x, rect.max.y)], s);
+                } else {
+                    painter.line_segment([pos2(rect.min.x, p.y), pos2(rect.max.x, p.y)], s);
+                }
+                if !down {
+                    // Dropped back on a ruler: delete it.
+                    if top.contains(p) || left.contains(p) {
+                        self.guides.remove(i);
+                    }
+                    self.dragging_guide = None;
+                }
+            } else if !down {
+                self.dragging_guide = None;
+            }
+        }
+        let _ = layout;
+    }
+}
+
+fn trim_num(v: f32) -> String {
+    let s = format!("{v:.2}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
 /// Raster scales are snapped to steps of 2^(1/4) so tiny zoom changes reuse textures.

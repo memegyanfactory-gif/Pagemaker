@@ -665,6 +665,45 @@ impl App {
             self.history.close_group();
             self.canvas.fit_requested = true;
         }
+        if self.doc.setup.facing_pages {
+            ui.horizontal(|ui| {
+                hint(ui, "Binding", &pal);
+                use pm_model::page::Binding;
+                for (b, l) in [
+                    (Binding::Left, "Left (most books)"),
+                    (Binding::Right, "Right"),
+                ] {
+                    if chip(ui, l, self.doc.setup.binding == b, &pal).clicked()
+                        && self.doc.setup.binding != b
+                    {
+                        let mut s = self.doc.setup.clone();
+                        s.binding = b;
+                        self.set_setup("Binding", "binding", s);
+                        self.history.close_group();
+                    }
+                }
+            });
+        }
+        // Save the current size as a custom preset (PAGE-09).
+        let size = self.doc.setup.size;
+        let is_preset = self.presets.iter().any(|p| {
+            let s = p.size();
+            (s.width.0 - size.width.0).abs() < 0.5 && (s.height.0 - size.height.0).abs() < 0.5
+        });
+        if !is_preset {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.preset_name)
+                        .hint_text("Name this size")
+                        .desired_width(140.0),
+                );
+                if small_button(ui, "Save size", &pal).clicked()
+                    && !self.preset_name.trim().is_empty()
+                {
+                    self.save_custom_preset();
+                }
+            });
+        }
     }
 
     /// Change the page size and re-fit the template's margins and text size (LAY-11, LAY-13).
@@ -703,6 +742,14 @@ impl App {
         } else {
             ["Top", "Bottom", "Left", "Right"]
         };
+        ui.horizontal(|ui| {
+            if chip(ui, "Link all four", self.margins_linked, &pal)
+                .on_hover_text("Change all margins together")
+                .clicked()
+            {
+                self.margins_linked = !self.margins_linked;
+            }
+        });
         egui::Grid::new("margins")
             .num_columns(2)
             .spacing(vec2(8.0, 6.0))
@@ -716,6 +763,11 @@ impl App {
                 }
             });
         if vals != before {
+            if self.margins_linked {
+                if let Some(k) = (0..4).find(|&k| vals[k] != before[k]) {
+                    vals = [vals[k]; 4];
+                }
+            }
             let [t, b, l, r] = vals.map(|v| self.unit.to_pt(v.max(0.0)));
             let mut s = self.doc.setup.clone();
             s.margins = Insets {
@@ -756,16 +808,64 @@ impl App {
         ui.add_space(8.0);
         section_title(ui, "Bleed", &pal);
         ui.add_space(2.0);
-        let mut bleed = self.unit.from_pt(self.doc.setup.bleed.top);
-        let b0 = bleed;
+        let bl = self.doc.setup.bleed;
+        let uniform = bl.top == bl.bottom && bl.top == bl.left && bl.top == bl.right;
+        let mut per_side = self.bleed_per_side || !uniform;
         ui.horizontal(|ui| {
-            let fw = (ui.available_width() - 8.0) / 2.0;
-            field(ui, "All", &mut bleed, self.unit, fw);
+            if chip(ui, "Per side", per_side, &pal).clicked() {
+                self.bleed_per_side = !per_side;
+                per_side = !per_side;
+            }
         });
-        if bleed != b0 {
+        let mut vals = [bl.top, bl.bottom, bl.left, bl.right].map(|v| self.unit.from_pt(v));
+        let before = vals;
+        let fw = (ui.available_width() - 8.0) / 2.0;
+        if per_side {
+            egui::Grid::new("bleed")
+                .num_columns(2)
+                .spacing(vec2(8.0, 6.0))
+                .show(ui, |ui| {
+                    for (k, l) in ["Top", "Bottom", "Inside", "Outside"].iter().enumerate() {
+                        field(ui, l, &mut vals[k], self.unit, fw);
+                        if k % 2 == 1 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        } else {
+            ui.horizontal(|ui| {
+                if field(ui, "All", &mut vals[0], self.unit, fw).changed() {
+                    vals = [vals[0]; 4];
+                }
+            });
+        }
+        if vals != before {
+            let [t, b, l, r] = vals.map(|v| self.unit.to_pt(v.max(0.0)));
             let mut s = self.doc.setup.clone();
-            s.bleed = Insets::uniform(self.unit.to_pt(bleed.max(0.0)));
+            s.bleed = Insets {
+                top: t,
+                bottom: b,
+                left: l,
+                right: r,
+            };
             self.set_setup("Bleed", "bleed", s);
+        }
+        ui.add_space(6.0);
+        section_title(ui, "Slug", &pal);
+        hint(
+            ui,
+            "Space outside the bleed for printer notes; exported with crop marks.",
+            &pal,
+        );
+        let mut slug = self.unit.from_pt(self.doc.setup.slug.top);
+        let s0 = slug;
+        ui.horizontal(|ui| {
+            field(ui, "All", &mut slug, self.unit, fw);
+        });
+        if slug != s0 {
+            let mut s = self.doc.setup.clone();
+            s.slug = Insets::uniform(self.unit.to_pt(slug.max(0.0)));
+            self.set_setup("Slug", "slug", s);
         }
     }
 
@@ -877,6 +977,24 @@ impl App {
             }
         });
         section_gap(ui, &pal);
+        self.char_styles_section(ui);
+        section_gap(ui, &pal);
+        section_title(
+            ui,
+            &format!(
+                "Edit “{}”",
+                if self.style_target < 13 {
+                    STYLE_SLOTS[self.style_target].to_string()
+                } else {
+                    customs
+                        .get(self.style_target - 13)
+                        .cloned()
+                        .unwrap_or_default()
+                }
+            ),
+            &pal,
+        );
+        ui.add_space(4.0);
         let mut sheet = self.doc.styles.clone();
         let target = self.style_target;
         if target >= 13 {
@@ -912,6 +1030,145 @@ impl App {
         style_editor(ui, st, &pal);
         if *st != before {
             self.set_styles("Edit style", &format!("style-{target}"), sheet);
+        }
+    }
+
+    /// Character styles (STY-01): applied to selected text in the editor.
+    fn char_styles_section(&mut self, ui: &mut Ui) {
+        let pal = *self.palette();
+        section_title(ui, "Character styles", &pal);
+        hint(
+            ui,
+            "Select text while editing and pick a character style in the editor bar.",
+            &pal,
+        );
+        ui.add_space(4.0);
+        let mut sheet = self.doc.styles.clone();
+        let mut changed = false;
+        let mut remove = None;
+        for (i, cs) in sheet.char_styles.iter_mut().enumerate() {
+            egui::Frame::new()
+                .fill(pal.field)
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let mut name = cs.name.clone();
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut name)
+                                    .desired_width(ui.available_width() - 30.0),
+                            )
+                            .changed()
+                            && !name.trim().is_empty()
+                        {
+                            cs.name = name;
+                            changed = true;
+                        }
+                        if ui.small_button("×").on_hover_text("Delete style").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        let mut tri = |ui: &mut Ui, label: &str, v: &mut Option<bool>| {
+                            let on = *v == Some(true);
+                            if chip(ui, label, on, &pal)
+                                .on_hover_text("Click to toggle; style leaves it alone when off")
+                                .clicked()
+                            {
+                                *v = if on { None } else { Some(true) };
+                                changed = true;
+                            }
+                        };
+                        tri(ui, "Bold", &mut cs.bold);
+                        tri(ui, "Italic", &mut cs.italic);
+                        tri(ui, "Small caps", &mut cs.small_caps);
+                        for (f, l) in [
+                            (Family::Serif, "Serif"),
+                            (Family::Sans, "Sans"),
+                            (Family::Mono, "Mono"),
+                        ] {
+                            let on = cs.family == Some(f);
+                            if chip(ui, l, on, &pal).clicked() {
+                                cs.family = if on { None } else { Some(f) };
+                                changed = true;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let mut has_color = cs.color.is_some();
+                        if ui.checkbox(&mut has_color, "Colour").changed() {
+                            cs.color = has_color.then_some([0x1a, 0x5f, 0xb4]);
+                            changed = true;
+                        }
+                        if let Some(c) = &mut cs.color {
+                            let mut col = egui::Color32::from_rgb(c[0], c[1], c[2]);
+                            if ui.color_edit_button_srgba(&mut col).changed() {
+                                *c = [col.r(), col.g(), col.b()];
+                                changed = true;
+                            }
+                        }
+                        let mut scale = cs.scale.unwrap_or(1.0) as f64 * 100.0;
+                        if ui
+                            .add(
+                                DragValue::new(&mut scale)
+                                    .range(30.0..=300.0)
+                                    .speed(0.5)
+                                    .prefix("Size ")
+                                    .suffix(" %"),
+                            )
+                            .changed()
+                        {
+                            cs.scale =
+                                ((scale - 100.0).abs() > 0.01).then_some((scale / 100.0) as f32);
+                            changed = true;
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if let Some(i) = remove {
+            let name = sheet.char_styles.remove(i).name;
+            let mut cmds = vec![Command::SetStyles(Box::new(sheet.clone()))];
+            for b in self.doc.stories.iter().flat_map(|st| st.blocks.iter()) {
+                if b.runs
+                    .iter()
+                    .any(|r| r.char_style.as_deref() == Some(&name))
+                {
+                    let mut nb = b.clone();
+                    for r in &mut nb.runs {
+                        if r.char_style.as_deref() == Some(&name) {
+                            r.char_style = None;
+                        }
+                    }
+                    cmds.push(Command::ReplaceBlock {
+                        block: Box::new(nb),
+                    });
+                }
+            }
+            self.apply("Delete character style", Command::Batch(cmds));
+            return;
+        }
+        if changed {
+            self.set_styles("Edit character style", "char-style", sheet);
+        }
+        if small_button(ui, "New character style", &pal).clicked() {
+            let mut s = self.doc.styles.clone();
+            let mut k = s.char_styles.len() + 1;
+            while s
+                .char_styles
+                .iter()
+                .any(|c| c.name == format!("Character {k}"))
+            {
+                k += 1;
+            }
+            s.char_styles.push(pm_model::doc::CharStyle {
+                name: format!("Character {k}"),
+                italic: Some(true),
+                ..Default::default()
+            });
+            self.apply("New character style", Command::SetStyles(Box::new(s)));
         }
     }
 
@@ -1090,11 +1347,7 @@ impl App {
             .on_hover_text("Template, text size, margins and columns (AI-04)")
             .clicked()
         {
-            let s = pm_ai::suggest_layout_rules(&self.doc, self.doc.setup.size);
-            let reason = s.reason.clone();
-            let cmd = s.to_command(&self.doc);
-            self.apply("Suggested layout", cmd);
-            self.notify(reason);
+            self.suggest_layout();
         }
         if !with_ai {
             return;

@@ -15,6 +15,8 @@ pub struct Settings {
     pub ask_before_sending: bool,
     pub monthly_cap_usd: Option<f64>,
     pub show_guides: bool,
+    /// Page sizes saved by the user (PAGE-09): name, width and height in points.
+    pub custom_presets: Vec<(String, f64, f64)>,
 }
 
 impl Default for Settings {
@@ -26,6 +28,7 @@ impl Default for Settings {
             ask_before_sending: false,
             monthly_cap_usd: Some(20.0),
             show_guides: true,
+            custom_presets: Vec::new(),
         }
     }
 }

@@ -280,6 +280,93 @@ impl History {
     }
 }
 
+/// Apply `f` to the characters `start..end` (byte offsets into the block's plain
+/// text), splitting runs at the boundaries and merging identical neighbours.
+pub fn format_range(runs: &[Run], start: usize, end: usize, f: impl Fn(&mut Run)) -> Vec<Run> {
+    let (start, end) = (start.min(end), start.max(end));
+    let mut out: Vec<Run> = Vec::with_capacity(runs.len() + 2);
+    let mut pos = 0usize;
+    for r in runs {
+        let (s, e) = (pos, pos + r.text.len());
+        pos = e;
+        if r.text.is_empty() || e <= start || s >= end {
+            out.push(r.clone());
+            continue;
+        }
+        let a = start.clamp(s, e) - s;
+        let b = end.clamp(s, e) - s;
+        let (a, b) = (floor_boundary(&r.text, a), floor_boundary(&r.text, b));
+        if a > 0 {
+            out.push(Run {
+                text: r.text[..a].to_string(),
+                ..r.clone()
+            });
+        }
+        let mut mid = Run {
+            text: r.text[a..b].to_string(),
+            ..r.clone()
+        };
+        f(&mut mid);
+        out.push(mid);
+        if b < r.text.len() {
+            out.push(Run {
+                text: r.text[b..].to_string(),
+                ..r.clone()
+            });
+        }
+    }
+    merge_runs(out)
+}
+
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// Merge neighbouring runs with identical formatting; drop empty text runs.
+pub fn merge_runs(runs: Vec<Run>) -> Vec<Run> {
+    let mut merged: Vec<Run> = Vec::with_capacity(runs.len());
+    for r in runs {
+        if r.text.is_empty() && r.note.is_none() {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(l)
+                if r.note.is_none()
+                    && l.note.is_none()
+                    && l.emphasis == r.emphasis
+                    && l.link == r.link
+                    && l.char_style == r.char_style =>
+            {
+                l.text.push_str(&r.text)
+            }
+            _ => merged.push(r),
+        }
+    }
+    merged
+}
+
+/// True if every character in `start..end` satisfies `pred` (for toggle buttons).
+pub fn range_all(runs: &[Run], start: usize, end: usize, pred: impl Fn(&Run) -> bool) -> bool {
+    let (start, end) = (start.min(end), start.max(end));
+    let mut pos = 0usize;
+    let mut any = false;
+    for r in runs {
+        let (s, e) = (pos, pos + r.text.len());
+        pos = e;
+        if r.text.is_empty() || e <= start || s >= end {
+            continue;
+        }
+        any = true;
+        if !pred(r) {
+            return false;
+        }
+    }
+    any
+}
+
 /// Replace the plain text of `runs` with `new_text`, keeping formatting outside
 /// the edited region: the common prefix and suffix keep their runs, and the
 /// changed middle takes the formatting of the run where the edit starts. Note
@@ -455,6 +542,19 @@ mod tests {
         );
         let out = replace_text(&[Run::plain("héllo")], "hélló");
         assert_eq!(out[0].text, "hélló");
+    }
+
+    #[test]
+    fn format_range_splits_and_merges() {
+        let runs = vec![Run::plain("Hello brave world")];
+        let out = format_range(&runs, 6, 11, |r| r.emphasis.bold = true);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].text, "brave");
+        assert!(out[1].emphasis.bold);
+        assert!(range_all(&out, 6, 11, |r| r.emphasis.bold));
+        assert!(!range_all(&out, 0, 11, |r| r.emphasis.bold));
+        let back = format_range(&out, 6, 11, |r| r.emphasis.bold = false);
+        assert_eq!(back, runs);
     }
 
     #[test]

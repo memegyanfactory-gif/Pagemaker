@@ -30,6 +30,19 @@ pub struct TextEdit {
     pub block: BlockId,
     pub buffer: String,
     pub group: String,
+    /// Current selection as byte offsets into `buffer`.
+    pub selection: Option<(usize, usize)>,
+}
+
+/// Inline formatting actions on the editor selection.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Fmt {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Super,
+    CharStyle(Option<String>),
 }
 
 /// Work running off the UI thread.
@@ -41,6 +54,10 @@ pub enum JobResult {
     },
     Semantic {
         result: Result<SemanticResult, String>,
+        spend: Spend,
+    },
+    Layout {
+        result: pm_ai::LayoutSuggestion,
         spend: Spend,
     },
     Assistant {
@@ -117,6 +134,9 @@ pub struct App {
     persistent: bool,
     allow_close: bool,
     pub(crate) export_dialog: Option<ExportDialog>,
+    pub(crate) margins_linked: bool,
+    pub(crate) bleed_per_side: bool,
+    pub(crate) preset_name: String,
 }
 
 fn spend_path() -> PathBuf {
@@ -153,7 +173,8 @@ impl App {
 
         let mut book = FontBook::default();
         let fonts = load_bundled(&mut book).expect("bundled fonts");
-        let presets = builtin_presets();
+        let mut presets = builtin_presets();
+        presets.extend(custom_presets(&settings));
         let mut ai = AiConfig::default().with_stored_key();
         ai.ask_before_sending = settings.ask_before_sending;
         ai.monthly_cap_usd = settings.monthly_cap_usd;
@@ -212,6 +233,9 @@ impl App {
             persistent,
             allow_close: false,
             export_dialog: None,
+            margins_linked: false,
+            bleed_per_side: false,
+            preset_name: String::new(),
         };
         app.relayout();
         app
@@ -340,6 +364,7 @@ impl App {
             block,
             buffer: text,
             group: format!("text-{}-{}", block.0, self.generation),
+            selection: None,
         });
     }
 
@@ -358,6 +383,54 @@ impl App {
         let runs = replace_text(&b.runs, &e.buffer);
         let (id, group) = (e.block, e.group.clone());
         self.apply_grouped("Edit text", &group, Command::SetRuns { block: id, runs });
+    }
+
+    /// Toggle formatting on a byte range of a block (TYPO-02, STY-01).
+    pub(crate) fn format_selection(&mut self, block: BlockId, a: usize, b: usize, f: Fmt) {
+        use pm_model::edit::{format_range, range_all};
+        let Some(runs) = self.doc.block(block).map(|x| x.runs.clone()) else {
+            return;
+        };
+        let label = match &f {
+            Fmt::Bold => "Bold",
+            Fmt::Italic => "Italic",
+            Fmt::Underline => "Underline",
+            Fmt::Strike => "Strikethrough",
+            Fmt::Super => "Superscript",
+            Fmt::CharStyle(_) => "Character style",
+        };
+        let new = match f {
+            Fmt::Bold => {
+                let v = !range_all(&runs, a, b, |r| r.emphasis.bold);
+                format_range(&runs, a, b, |r| r.emphasis.bold = v)
+            }
+            Fmt::Italic => {
+                let v = !range_all(&runs, a, b, |r| r.emphasis.italic);
+                format_range(&runs, a, b, |r| r.emphasis.italic = v)
+            }
+            Fmt::Underline => {
+                let v = !range_all(&runs, a, b, |r| r.emphasis.underline);
+                format_range(&runs, a, b, |r| r.emphasis.underline = v)
+            }
+            Fmt::Strike => {
+                let v = !range_all(&runs, a, b, |r| r.emphasis.strike);
+                format_range(&runs, a, b, |r| r.emphasis.strike = v)
+            }
+            Fmt::Super => {
+                let v = !range_all(&runs, a, b, |r| r.emphasis.superscript);
+                format_range(&runs, a, b, |r| {
+                    r.emphasis.superscript = v;
+                    r.emphasis.subscript = false;
+                })
+            }
+            Fmt::CharStyle(name) => format_range(&runs, a, b, |r| r.char_style = name.clone()),
+        };
+        self.history.close_group();
+        self.apply(label, Command::SetRuns { block, runs: new });
+        if let Some(e) = &mut self.editing {
+            // Typing after a format change starts a new undo group.
+            e.group = format!("text-{}-{}-f", block.0, self.generation);
+        }
     }
 
     /// Close the editor; text typed with Enter becomes separate paragraphs.
@@ -760,6 +833,43 @@ impl App {
         f
     }
 
+    /// Suggest template, size, margins and columns for the page size (AI-04):
+    /// Claude when a key is set, otherwise the rules.
+    pub(crate) fn suggest_layout(&mut self) {
+        if !self.ai.is_configured() {
+            let s = pm_ai::suggest_layout_rules(&self.doc, self.doc.setup.size);
+            let reason = s.reason.clone();
+            let cmd = s.to_command(&self.doc);
+            self.apply("Suggested layout", cmd);
+            self.notify(reason);
+            return;
+        }
+        if self.job.is_some() {
+            return;
+        }
+        let doc = self.doc.clone();
+        let cfg = self.ai.clone();
+        let spend = self.spend.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let (result, spend) = match pm_ai::connect(&cfg, spend.clone()) {
+                Ok(p) => {
+                    let r = pm_ai::suggest_layout(Some(&p), &cfg, &doc, doc.setup.size);
+                    (r, p.spend())
+                }
+                Err(_) => (pm_ai::suggest_layout_rules(&doc, doc.setup.size), spend),
+            };
+            let _ = tx.send(JobResult::Layout { result, spend });
+        });
+        self.job = Some(Job {
+            label: "Designing a layout".into(),
+            rx,
+            progress: Arc::new(Mutex::new("Choosing a layout…".into())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+        });
+    }
+
     /// Send a message to the assistant (AI-02).
     pub(crate) fn send_to_assistant(&mut self, msg: String) {
         if self.job.is_some() || msg.trim().is_empty() {
@@ -840,6 +950,17 @@ impl App {
                     }
                     Err(e) => self.notify(format!("AI structure pass failed: {e}")),
                 }
+            }
+            JobResult::Layout { result, spend } => {
+                self.spend = spend;
+                if self.persistent {
+                    let _ = self.spend.save(&spend_path());
+                }
+                let reason = result.reason.clone();
+                let who = if result.from_ai { "AI" } else { "Rules" };
+                let cmd = result.to_command(&self.doc);
+                self.apply("Suggested layout", cmd);
+                self.notify(format!("{who}: {reason}"));
             }
             JobResult::Assistant {
                 result,
@@ -1176,6 +1297,7 @@ impl App {
                 zin: c && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
                 zout: c && i.key_pressed(egui::Key::Minus),
                 v: free && i.key_pressed(egui::Key::V),
+                w: free && i.key_pressed(egui::Key::W),
                 t: free && i.key_pressed(egui::Key::T),
                 h: free && i.key_pressed(egui::Key::H),
                 export: c && i.key_pressed(egui::Key::E),
@@ -1212,6 +1334,9 @@ impl App {
         }
         if k.v {
             self.canvas.tool = Tool::Select;
+        }
+        if k.w {
+            self.canvas.preview = !self.canvas.preview;
         }
         if k.t {
             self.canvas.tool = Tool::Text;
@@ -1289,6 +1414,40 @@ impl App {
         }
     }
 
+    /// Save the current page size as a named preset (PAGE-09).
+    pub(crate) fn save_custom_preset(&mut self) {
+        let name = self.preset_name.trim().to_string();
+        let s = self.doc.setup.size;
+        self.settings.custom_presets.retain(|(n, _, _)| *n != name);
+        self.settings
+            .custom_presets
+            .push((name.clone(), s.width.0, s.height.0));
+        if self.persistent {
+            self.settings.save();
+        }
+        self.presets
+            .retain(|p| !(p.group == "Custom" && p.name == name));
+        self.presets.extend(custom_presets(&Settings {
+            custom_presets: vec![(name.clone(), s.width.0, s.height.0)],
+            ..Settings::default()
+        }));
+        self.preset_name.clear();
+        self.notify(format!("Saved page size “{name}”"));
+    }
+
+    /// Undo back to (and including) history step `index` (0 = oldest).
+    pub(crate) fn undo_to(&mut self, index: usize) {
+        self.finish_edit();
+        let n = self.history.labels().count();
+        for _ in index..n {
+            if self.history.undo(&mut self.doc).is_none() {
+                break;
+            }
+        }
+        self.dirty = true;
+        self.relayout();
+    }
+
     pub(crate) fn open_export_dialog(&mut self) {
         self.export_dialog = Some(ExportDialog {
             preset: 1,
@@ -1314,6 +1473,7 @@ struct Keys {
     zin: bool,
     zout: bool,
     v: bool,
+    w: bool,
     t: bool,
     h: bool,
     export: bool,
@@ -1331,6 +1491,20 @@ struct Keys {
     up: bool,
     down: bool,
     alt: bool,
+}
+
+fn custom_presets(settings: &Settings) -> Vec<Preset> {
+    settings
+        .custom_presets
+        .iter()
+        .map(|(name, w, h)| Preset {
+            group: "Custom".into(),
+            name: name.clone(),
+            width: *w,
+            height: *h,
+            unit: Unit::Pt,
+        })
+        .collect()
 }
 
 fn sanitize(s: &str) -> String {
@@ -1418,6 +1592,7 @@ impl eframe::App for App {
                 return;
             }
             let facing = self.doc.setup.facing_pages;
+            self.canvas.unit = self.unit;
             let overlay = Overlay {
                 selected: self.selected,
                 flagged: &self.flagged,
