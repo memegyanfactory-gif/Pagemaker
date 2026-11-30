@@ -1,16 +1,14 @@
-//! PDF import entry point (wired to `pm-pdfin`).
+//! PDF import entry point (pure-Rust `pm-pdfin`).
 
 use pm_model::doc::StyleSheet;
 use pm_model::import::{ImportError, Imported};
 use pm_model::page::PageSetup;
 
 pub fn import(
-    _bytes: &[u8],
-    _name: &str,
-    _setup: PageSetup,
-    _styles: StyleSheet,
+    bytes: &[u8],
+    name: &str,
+    setup: PageSetup,
+    styles: StyleSheet,
 ) -> Result<Imported, ImportError> {
-    Err(ImportError(
-        "PDF import is still being finished in this build".into(),
-    ))
+    pm_pdfin::import_pdf(bytes, name, setup, styles)
 }

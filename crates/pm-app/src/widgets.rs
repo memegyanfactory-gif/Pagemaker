@@ -103,16 +103,6 @@ pub fn primary_button(ui: &mut Ui, text: &str, pal: &Palette) -> egui::Response 
     )
 }
 
-/// Full-width neutral button.
-pub fn subtle_button(ui: &mut Ui, text: &str, pal: &Palette) -> egui::Response {
-    ui.add_sized(
-        vec2(ui.available_width(), 28.0),
-        egui::Button::new(RichText::new(text).color(pal.text))
-            .fill(pal.field)
-            .corner_radius(CornerRadius::same(6)),
-    )
-}
-
 /// Neutral button sized to its text.
 pub fn small_button(ui: &mut Ui, text: &str, pal: &Palette) -> egui::Response {
     ui.add(
@@ -150,7 +140,7 @@ pub fn tabs(ui: &mut Ui, labels: &[&str], current: usize, pal: &Palette) -> Opti
             pos2(rect.min.x + 2.0 + i as f32 * tw, rect.min.y + 2.0),
             vec2(tw, 24.0),
         );
-        let resp = ui.interact(r, ui.id().with(("tab", l)), Sense::click());
+        let resp = ui.interact(r, ui.scope_id().with(("tab", l)), Sense::click());
         if i == current {
             ui.painter()
                 .rect_filled(r, CornerRadius::same(6), pal.panel);
@@ -171,9 +161,7 @@ pub fn tabs(ui: &mut Ui, labels: &[&str], current: usize, pal: &Palette) -> Opti
             theme::medium(11.5),
             if i == current { pal.text } else { pal.muted },
         );
-        resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, true, i == current, *l)
-        });
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, i == current, *l));
         if resp.clicked() {
             clicked = Some(i);
         }
@@ -191,7 +179,6 @@ pub enum Icon {
     Undo,
     Redo,
     Sparkle,
-    Menu,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, on: bool, pal: &Palette) -> egui::Response {
@@ -276,11 +263,6 @@ pub fn draw_icon(p: &egui::Painter, icon: Icon, m: egui::Pos2, c: Color32) {
             };
             p.add(star(m.x - 1.0, m.y + 1.0, 6.0));
             p.add(star(m.x + 5.0, m.y - 5.0, 2.6));
-        }
-        Icon::Menu => {
-            for dy in [-4.0, 0.0, 4.0] {
-                p.line_segment([pos2(m.x - 6.0, m.y + dy), pos2(m.x + 6.0, m.y + dy)], s);
-            }
         }
     }
 }

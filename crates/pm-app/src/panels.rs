@@ -201,7 +201,11 @@ impl App {
                     });
                 if let Some(job) = &self.job {
                     ui.add_space(6.0);
-                    let msg = job.progress.lock().map(|m| m.clone()).unwrap_or_default();
+                    let mut msg = job.progress.lock().map(|m| m.clone()).unwrap_or_default();
+                    let secs = job.started.elapsed().as_secs();
+                    if secs >= 3 {
+                        msg = format!("{msg}  {secs}s");
+                    }
                     ui.add(egui::Spinner::new().size(14.0).color(pal.accent));
                     ui.label(RichText::new(msg).small().color(pal.muted));
                 }
@@ -536,7 +540,7 @@ impl App {
         let pos = pos2(r.min.x, r.max.y + 8.0);
         let mut buffer = edit.buffer.clone();
         let mut done = false;
-        egui::Area::new(egui::Id::new("text-editor"))
+        egui::Area::new(egui::Id::unique("text-editor"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
             .show(ui.ctx(), |ui| {

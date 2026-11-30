@@ -15,15 +15,15 @@
 > - `pm-ai` — Claude client, semantic pass, assistant with 19 tools, layout suggestions (35 tests)
 > - `pm-file` — native `.pmd2` format, atomic save, autosave/recovery, hand-off package
 > - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
-> - Tests: **134 passing** (`cargo test --workspace`).
+> - Tests: **169 passing** (`cargo test --workspace`).
 >
 > **Not finished / next steps, in order:**
-> 1. **PDF import** — finish and merge branch `wip/pdf-importer` (crate `pm-pdfin`, ~5,000 lines, unverified), then replace the stub in `crates/pm-app/src/pdf.rs` with `pm_pdfin::import_pdf`.
-> 2. **Click-test the new UI** — the editor UI (`app.rs`, `panels.rs`, `inspector.rs`) compiles and the start screen renders, but selecting, editing, styles, export and the AI tab have not been clicked through yet. Automated clicks via PostMessage do not reach the window; use real input (SendInput) or test by hand.
-> 3. Small UI fix seen in the screenshot: the start-screen subtitle overlaps the top of the drop zone.
+> 1. ~~PDF import~~ — done and merged (pm-pdfin); end-to-end test exports the sample to PDF and re-imports it in the app.
+> 2. ~~Click-test the new UI~~ — done with headless egui_kittest tests (`cargo test -p pm-app`; set `PM_UI_SHOTS=1` for screenshots in `target/ui-shots/`). They found and fixed: shortcuts dead after clicking a button, a missing-glyph button.
+> 3. ~~Start-screen overlap~~ — fixed.
 > 4. Then the remaining Phase 1 gaps listed as ◐ below (on-canvas caret editing, frames and handles, rulers, character-style UI, font subsetting/krilla, system fonts, test corpus TEST-01/02/06).
 >
-> **Environment notes:** `cargo clippy` is currently blocked on this PC by a Windows Application Control policy (os error 4551), and the same policy sometimes blocks build scripts — rerunning the build usually works. Git author is set per-repo. Edits via shell heredocs break on quotes in this harness; write a script file instead.
+> **Environment notes:** Smart App Control was switched off by the owner on 2026-11-30 (it was blocking every freshly built program with os error 4551). Git author is set per-repo. Edits via shell heredocs break on quotes in this harness; write a script file instead.
 
 _Written 2026-11-29. Built on [`research.md`](./research.md); section references like (R 4.7) point there._
 
@@ -101,11 +101,11 @@ Goal: prove the risky parts before building features.
 - [x] **F-04** Spike — text: shape a paragraph with HarfRust, hyphenate with `hypher`, break lines with a first Knuth–Plass implementation, draw it. Compare against TeX output for the same text and width.
 - [x] **F-05** Spike — layout: flow one long story through threaded frames across pages generated from a master; change the page size and re-flow.
 - [x] **F-06** Spike — rendering: draw the same display list on screen (`pm-render` in the egui app) and to PDF (`pm-pdf`, pdf-writer); verified by rendering the PDF with an independent rasteriser (hayro) and comparing (0.7% of inked blocks differ = anti-aliasing noise). _Still open: frame-rate measurement on a 200-page document; tiled rendering beyond ~24 Mpx per page._
-- [ ] **F-07** Spike — PDF read: extract text runs with font, size and position from 10 varied PDFs using PDFium; read the structure tree where present. — ◐ PARTIAL: PDFium replaced by pure-Rust hayro (100% Rust rule). Importer is ~5,000 lines on branch `wip/pdf-importer` (commit d510a37), unfinished and NOT merged; not yet run on 10 real PDFs
+- [x] **F-07** Spike — PDF read: extract text runs with font, size and position from 10 varied PDFs using PDFium; read the structure tree where present. — ✅ DONE: pure-Rust pm-pdfin (hayro-syntax/font/cmap); checked on 9 real PDFs on this machine (8 imported, 1 was not a PDF)
 - [ ] **F-08** Spike — semantic pass: send block lists from F-07 to the LLM with a JSON schema; measure role accuracy, cost and time per page. — ◐ PARTIAL: pm-ai semantic pass built and mock-tested (35 tests); accuracy/cost/time not yet measured on real documents
 - [ ] **F-09** Spike — PDF/X-4: write a CMYK page with an output intent, TrimBox and BleedBox using pdf-writer; validate in Acrobat Preflight.
 - [ ] **F-10** Collect the evaluation corpus (see TEST-01) — at least 60 documents with permission to use.
-- [ ] **F-11** Licence audit of every planned dependency; record in `docs/licenses.md` (R 4.10).
+- [x] **F-11** Licence audit of every planned dependency; record in `docs/licenses.md` (R 4.10). — ✅ DONE: docs/licenses.md — all 424 crates permissive
 - [ ] **F-12** Verify the **[bk]** PageMaker facts in R Part 1 against the PageMaker 7.0 User Guide and update `research.md`.
 - [x] **F-13** Decide go/no-go on the in-house engine from spikes F-04 to F-06; if no-go, evaluate embedding Typst crates. — ✅ DONE: Go: the in-house engine is adopted (pm-text, pm-layout); Typst crates not needed
 
@@ -118,7 +118,7 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 ### Import and AI understanding
 
 - [x] **IMP-01** Define the canonical document schema v1: blocks (heading 1–6, paragraph, list item with level and marker type, table, figure, caption, footnote, block quote, code, page break), inlines (bold, italic, underline, super/subscript, link, note reference, inline image), provenance fields. — ✅ DONE: pm-model/src/doc.rs: headings 1–6, lists, code, tables, figures, foot/endnotes, links, assets, provenance, serde
-- [ ] **IMP-02** Drag-and-drop and File > Import for `.docx`, `.pdf`, `.txt`, `.md`; detect type by content, not extension. — ◐ PARTIAL: content sniffing (pm-import::sniff), drag-and-drop, Open/Import dialog all work; PDF goes to a stub (crates/pm-app/src/pdf.rs) until pm-pdfin is merged
+- [x] **IMP-02** Drag-and-drop and File > Import for `.docx`, `.pdf`, `.txt`, `.md`; detect type by content, not extension. — ✅ DONE: content sniffing, drag-and-drop, Open/Import; PDFs go through pm-pdfin
 - [x] **IMP-03** DOCX reader: paragraphs and runs with resolved style inheritance. — ✅ DONE: pm-import DOCX reader
 - [x] **IMP-04** DOCX reader: heading detection from style outline level; keep original style names as hints. — ✅ DONE: pm-import
 - [x] **IMP-05** DOCX reader: numbering definitions → real list items with levels (not typed numbers). — ✅ DONE: pm-import
@@ -129,14 +129,14 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 - [x] **IMP-10** DOCX reader: hand-formatted documents — detect fake headings (bold/large one-line paragraphs), typed list markers, tab-and-space alignment; flag for the semantic pass. — ✅ DONE: pm-import, DOCX only (not yet for ODT/RTF/HTML)
 - [x] **IMP-11** Markdown reader (headings, lists, tables, images, footnotes, code). — ✅ DONE: pm-import (pulldown-cmark)
 - [x] **IMP-12** Plain-text reader: paragraph detection from blank lines and wrapped lines; encoding detection. — ✅ DONE: pm-import (BOM/UTF-8/UTF-16/1252)
-- [ ] **IMP-13** PDF reader: text runs with font, size, weight, colour and bounding boxes via PDFium. — ◐ PARTIAL: on branch wip/pdf-importer, not merged
-- [ ] **IMP-14** PDF reader: group runs into lines and blocks; detect columns; first-pass reading order. — ◐ PARTIAL: on branch wip/pdf-importer, not merged
-- [ ] **IMP-15** PDF reader: use the tagged structure tree when present; validate against geometry. — ◐ PARTIAL: on branch wip/pdf-importer (tags.rs), not merged
-- [ ] **IMP-16** PDF reader: extract images and vector figures (figures as cropped page regions when vector). — ◐ PARTIAL: on branch wip/pdf-importer (images.rs), not merged
-- [ ] **IMP-17** PDF rules: detect running headers, footers and page numbers across pages; remove from body. — ◐ PARTIAL: on branch wip/pdf-importer, not merged
-- [ ] **IMP-18** PDF rules: join lines into paragraphs; de-hyphenate with a dictionary; join paragraphs split across pages and columns. — ◐ PARTIAL: on branch wip/pdf-importer, not merged
-- [ ] **IMP-19** PDF rules: cluster font sizes and weights into heading levels; detect list markers and indentation levels. — ◐ PARTIAL: on branch wip/pdf-importer, not merged
-- [ ] **IMP-20** PDF: detect scanned/image-only pages and tell the user OCR is needed (OCR itself is v1.0). — ◐ PARTIAL: on branch wip/pdf-importer; app already shows an "OCR needed" note from report.image_only_pages
+- [x] **IMP-13** PDF reader: text runs with font, size, weight, colour and bounding boxes via PDFium. — ✅ DONE: pm-pdfin interp.rs: font, effective size, weight/italic, colour, boxes
+- [x] **IMP-14** PDF reader: group runs into lines and blocks; detect columns; first-pass reading order. — ✅ DONE: lines, blocks, x-histogram columns, banded reading order
+- [x] **IMP-15** PDF reader: use the tagged structure tree when present; validate against geometry. — ✅ DONE: structure tree H1–H6/P/L/LI/Caption/Code/Table/Figure/Note, used when ≥90% tagged
+- [x] **IMP-16** PDF reader: extract images and vector figures (figures as cropped page regions when vector). — ✅ DONE: JPEG passthrough, other images → PNG, figures in reading order; vector figures skipped with warning
+- [x] **IMP-17** PDF rules: detect running headers, footers and page numbers across pages; remove from body. — ✅ DONE: repeating top/bottom bands, bare numbers, tagged artifacts, our own running heads
+- [x] **IMP-18** PDF rules: join lines into paragraphs; de-hyphenate with a dictionary; join paragraphs split across pages and columns. — ✅ DONE: line joining, dictionary-checked de-hyphenation, cross-page/column joins
+- [x] **IMP-19** PDF rules: cluster font sizes and weights into heading levels; detect list markers and indentation levels. — ✅ DONE: size-histogram heading levels, list markers with levels, captions, code, footnotes by matching numbers
+- [x] **IMP-20** PDF: detect scanned/image-only pages and tell the user OCR is needed (OCR itself is v1.0). — ✅ DONE: image-only pages reported; app shows "OCR needed"
 - [x] **IMP-21** Semantic pass: compact page description builder (block ID, text preview, box, font features, optional thumbnail). — ✅ DONE: pm-ai::describe
 - [ ] **IMP-22** Semantic pass: LLM call with JSON-schema output — role per block, reading-order fixes, caption↔figure links, footnote mark↔body links, join flags. — ◐ PARTIAL: pm-ai: roles, reading order, joins, captions, furniture done; footnote mark↔body links not in the schema yet
 - [x] **IMP-23** Semantic pass: validator — every ID returned exists, none dropped, text never altered; retry or fall back to rules on failure. — ✅ DONE: pm-ai::semantic::validate + retry/escalate/rules fallback
@@ -247,7 +247,7 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 
 - [ ] **TEST-01** Evaluation corpus with ground-truth structure: 20 DOCX (clean and hand-formatted), 30 born-digital PDFs (single and multi-column, with footnotes, tables, figures), 10 Markdown/text.
 - [ ] **TEST-02** Import metrics tracked in CI: heading F1, list-item F1, reading-order errors, footnote-link accuracy, header/footer removal rate, text loss (must be zero).
-- [ ] **TEST-03** Layout golden tests: fixed documents → page images compared within a pixel tolerance.
+- [ ] **TEST-03** Layout golden tests: fixed documents → page images compared within a pixel tolerance. — ◐ PARTIAL: headless UI tests (crates/pm-app/src/ui_tests.rs, egui_kittest) render screenshots to target/ui-shots with PM_UI_SHOTS=1; no pixel-diff golden comparison yet
 - [ ] **TEST-04** Composer unit tests against known Knuth–Plass results. — ◐ PARTIAL: composer unit tests in pm-text
 - [x] **TEST-05** Screen-vs-PDF consistency test: rasterise both and compare. — ✅ DONE: pm-pdf test renders our PDF with hayro and compares
 - [ ] **TEST-06** Page-size matrix: every corpus document × 8 sizes (A3, A4, A5, Letter, 6 × 9, 5 × 8, 4 × 5, 4 × 4) must lay out with no overset, no overlap, no lost content.

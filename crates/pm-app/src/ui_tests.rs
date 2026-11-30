@@ -110,7 +110,9 @@ fn double_click_edits_text_live_and_undo_restores() {
     assert_eq!(h.state().editing.as_ref().map(|e| e.block), Some(id));
     // Type at the end of the paragraph.
     key(&mut h, Key::End, Modifiers::COMMAND);
-    h.input_mut().events.push(Event::Text(" Added words.".into()));
+    h.input_mut()
+        .events
+        .push(Event::Text(" Added words.".into()));
     h.run_steps(4);
     let after = h.state().doc.block(id).unwrap().text();
     assert!(after.ends_with("Added words."), "{after}");
@@ -197,4 +199,92 @@ fn export_dialog_opens() {
     let d = h.state().export_dialog.clone().unwrap();
     let bytes = h.state().pdf_bytes(&d);
     assert!(bytes.starts_with(b"%PDF"));
+}
+
+fn wait_for_job(h: &mut Harness<App>) {
+    for _ in 0..400 {
+        if h.state().job.is_none() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.run_steps(1);
+    }
+    panic!("job did not finish");
+}
+
+#[test]
+fn killer_flow_pdf_round_trip() {
+    let mut h = harness();
+    open_sample(&mut h);
+    let d = crate::app::ExportDialog {
+        preset: 0,
+        crop_marks: false,
+        bleed: false,
+        all_pages: true,
+        from: 1,
+        to: 99,
+    };
+    let pdf = h.state().pdf_bytes(&d);
+    let headings_before = h.state().layout.outline.len();
+    h.state_mut()
+        .import_bytes(pdf, std::path::PathBuf::from("sample.pdf"));
+    wait_for_job(&mut h);
+    h.run_steps(4);
+    let app = h.state();
+    assert!(app.report.is_some(), "import report");
+    assert_eq!(
+        app.source.as_ref().map(|s| s.name.as_str()),
+        Some("sample.pdf")
+    );
+    // Headings come back as headings, and the text re-flows into pages.
+    assert!(
+        app.layout.outline.len() + 1 >= headings_before,
+        "{} vs {headings_before}",
+        app.layout.outline.len()
+    );
+    assert!(app.doc.word_count() > 800, "words {}", app.doc.word_count());
+    assert!(
+        app.doc.furniture.footers.len() + app.doc.furniture.headers.len() > 0
+            || app.doc.word_count() < 1000
+    );
+    shot(&mut h, "11-pdf-imported");
+}
+
+#[test]
+fn markdown_import_and_save_round_trip() {
+    let mut h = harness();
+    open_sample(&mut h);
+    let md = "# Report
+
+Intro paragraph.
+
+## Data
+
+| A | B |
+|---|---|
+| 1 | 2 |
+
+- one
+- two
+
+Text with a note.[^1]
+
+[^1]: The note.
+";
+    h.state_mut()
+        .import_bytes(md.as_bytes().to_vec(), std::path::PathBuf::from("r.md"));
+    wait_for_job(&mut h);
+    h.run_steps(4);
+    let app = h.state();
+    let roles: Vec<Role> = app.doc.stories[0].blocks.iter().map(|b| b.role).collect();
+    assert!(roles.contains(&Role::Table));
+    assert_eq!(app.doc.notes.len(), 1);
+    let pkg = pm_file::Package {
+        doc: app.doc.clone(),
+        source: None,
+        thumbnail: None,
+    };
+    let back = pm_file::from_bytes(&pm_file::to_bytes(&pkg).unwrap()).unwrap();
+    assert_eq!(back.doc.stories, app.doc.stories);
+    shot(&mut h, "12-md-imported");
 }

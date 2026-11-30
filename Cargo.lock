@@ -2684,6 +2684,7 @@ dependencies = [
  "pm-layout",
  "pm-model",
  "pm-pdf",
+ "pm-pdfin",
  "pm-render",
  "pm-text",
  "rfd",

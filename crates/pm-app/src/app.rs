@@ -35,7 +35,7 @@ pub struct TextEdit {
 /// Work running off the UI thread.
 pub enum JobResult {
     Imported {
-        result: Result<Imported, String>,
+        result: Result<Box<Imported>, String>,
         path: PathBuf,
         bytes: Arc<Vec<u8>>,
     },
@@ -603,6 +603,7 @@ impl App {
                 Some(SourceKind::Pdf) => crate::pdf::import(&b2, &name, setup, styles),
                 _ => pm_import::import_with_base(&b2, &name, setup, styles, base.as_deref()),
             }
+            .map(Box::new)
             .map_err(|e| e.to_string());
             let _ = tx.send(JobResult::Imported {
                 result,
@@ -820,7 +821,7 @@ impl App {
                 path,
                 bytes,
             } => match result {
-                Ok(imp) => self.finish_import(imp, path, bytes),
+                Ok(imp) => self.finish_import(*imp, path, bytes),
                 Err(e) => {
                     self.show_start = self.layout.pages.is_empty();
                     self.notify(format!("Import failed: {e}"));

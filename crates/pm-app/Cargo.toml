@@ -23,6 +23,7 @@ pm-render.workspace = true
 pm-ai.workspace = true
 pm-import.workspace = true
 pm-file.workspace = true
+pm-pdfin.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

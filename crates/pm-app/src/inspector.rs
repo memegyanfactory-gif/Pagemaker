@@ -415,9 +415,9 @@ impl App {
                         if on { pal.accent } else { pal.text },
                     );
                     resp.widget_info(|| {
-                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, *t)
-                });
-                let resp = resp.on_hover_text(templates::describe(t));
+                        egui::WidgetInfo::selected(egui::Role::Button, true, on, *t)
+                    });
+                    let resp = resp.on_hover_text(templates::describe(t));
                     if resp.clicked() {
                         pick = Some(*t);
                     }
