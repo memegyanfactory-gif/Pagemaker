@@ -24,8 +24,11 @@ use pm_model::doc::{
 };
 use pm_model::page::PageSetup;
 use pm_model::units::Pt;
+use pm_text::font::Features;
 use pm_text::font::{Family, FontBook, Shaped};
-use pm_text::paragraph::{compose, Align, Line, ParagraphSpec, TextRun, STRIKE, UNDERLINE};
+use pm_text::paragraph::{
+    compose, Align, Leader, Line, ParagraphSpec, TabAlign, TabStop, TextRun, STRIKE, UNDERLINE,
+};
 
 pub use pm_text::font::Faces as Fonts;
 pub use pm_text::font::FontId;
@@ -206,9 +209,18 @@ pub struct LayoutCache {
     paragraphs: HashMap<u64, Arc<Vec<Line>>>,
     pub hits: usize,
     pub misses: usize,
+    /// Family names styles asked for that the font book lacks (last layout).
+    missing: std::collections::BTreeSet<String>,
 }
 
 impl LayoutCache {
+    /// Font families named in styles but not in the font book during the last
+    /// layout; text in them was set in the generic fallback (TYPO-01). The app
+    /// shows these in a missing-fonts dialog.
+    pub fn missing_fonts(&self) -> Vec<String> {
+        self.missing.iter().cloned().collect()
+    }
+
     pub fn len(&self) -> usize {
         self.paragraphs.len()
     }
@@ -226,11 +238,39 @@ fn align_of(a: DocAlign) -> Align {
     }
 }
 
-fn family_of(fonts: &Fonts, f: DocFamily) -> Family {
+/// The family to use: the named one when the book has it (loaded by the app
+/// before layout), else the generic one (TYPO-01 missing-font substitution).
+fn family_of(fonts: &Fonts, book: &FontBook, f: DocFamily, name: Option<&str>) -> Family {
+    if let Some(fam) = name.and_then(|n| book.family(n)) {
+        return fam;
+    }
     match f {
         DocFamily::Serif => fonts.serif,
         DocFamily::Sans => fonts.sans,
         DocFamily::Mono => fonts.mono,
+    }
+}
+
+/// Convert a model tab stop to the composer's.
+fn tab_of(t: &pm_model::doc::TabStop, language: &str) -> TabStop {
+    use pm_model::doc::{TabAlign as A, TabLeader as L};
+    TabStop {
+        position: t.position.0,
+        align: match t.align {
+            A::Left => TabAlign::Left,
+            A::Center => TabAlign::Center,
+            A::Right => TabAlign::Right,
+            A::Decimal => TabAlign::Decimal(
+                t.decimal
+                    .unwrap_or_else(|| pm_text::lang::decimal_separator(language)),
+            ),
+        },
+        leader: match t.leader {
+            L::None => Leader::None,
+            L::Dots => Leader::Dots,
+            L::Dashes => Leader::Dashes,
+            L::Underline => Leader::Underline,
+        },
     }
 }
 
@@ -311,6 +351,7 @@ impl Ctx<'_> {
         style: &ParagraphStyle,
         family: Family,
         links: &mut Vec<String>,
+        missing: &mut Vec<String>,
     ) -> TextRun {
         let cs: Option<&CharStyle> = run
             .char_style
@@ -319,10 +360,22 @@ impl Ctx<'_> {
         let e = run.emphasis;
         let fam = if e.code {
             self.fonts.mono
+        } else if let Some(c) = cs {
+            // A named family that is missing falls back to the char style's
+            // generic family, else the paragraph's family.
+            let base = c
+                .family
+                .map(|f| family_of(self.fonts, self.book, f, None))
+                .unwrap_or(family);
+            match c.family_name.as_deref() {
+                Some(n) => self.book.family(n).unwrap_or_else(|| {
+                    missing.push(n.to_string());
+                    base
+                }),
+                None => base,
+            }
         } else {
-            cs.and_then(|c| c.family)
-                .map(|f| family_of(self.fonts, f))
-                .unwrap_or(family)
+            family
         };
         let bold = cs.and_then(|c| c.bold).unwrap_or(e.bold || style.bold);
         let italic = cs
@@ -332,9 +385,15 @@ impl Ctx<'_> {
         let mut t = TextRun::new(run.text.clone(), fam.pick(italic, bold));
         t.color = cs.and_then(|c| c.color).unwrap_or(style.color);
         t.scale = cs.and_then(|c| c.scale).map(f64::from).unwrap_or(1.0);
+        t.tracking = cs.and_then(|c| c.tracking).unwrap_or(style.tracking).into();
+        if cs
+            .and_then(|c| c.oldstyle_figures)
+            .unwrap_or(style.oldstyle_figures)
+        {
+            t.features = t.features.with(Features::OLDSTYLE_FIGURES);
+        }
         if small_caps {
-            t.text = t.text.to_uppercase();
-            t.scale *= 0.8;
+            t.set_small_caps(self.book);
         }
         if e.superscript {
             t.scale *= 0.65;
@@ -348,6 +407,10 @@ impl Ctx<'_> {
         }
         if e.strike {
             t.deco |= STRIKE;
+        }
+        if let Some(shift) = cs.and_then(|c| c.baseline_shift) {
+            // Points → ems of the paragraph size, on top of super/subscript.
+            t.rise += shift as f64 / style.font_size.0.max(1.0);
         }
         if let Some(note) = run.note {
             let (tag, number) = self.note_tags.get(&note).copied().unwrap_or((0, 0));
@@ -369,21 +432,8 @@ impl Ctx<'_> {
     /// Compose (or fetch) a paragraph.
     fn compose(&self, cache: &mut LayoutCache, spec: &ParagraphSpec, width: f64) -> Arc<Vec<Line>> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        for r in &spec.runs {
-            r.text.hash(&mut h);
-            r.font.hash(&mut h);
-            r.scale.to_bits().hash(&mut h);
-            r.rise.to_bits().hash(&mut h);
-            r.color.hash(&mut h);
-            r.deco.hash(&mut h);
-            r.tag.hash(&mut h);
-        }
-        spec.size.to_bits().hash(&mut h);
-        (spec.align as u8).hash(&mut h);
-        spec.first_line_indent.to_bits().hash(&mut h);
-        spec.left_indent.to_bits().hash(&mut h);
-        spec.hyphenate.hash(&mut h);
-        spec.marker.as_ref().map(|m| (&m.text, m.font)).hash(&mut h);
+        // pm-text hashes every field that affects composition.
+        spec.hash(&mut h);
         width.to_bits().hash(&mut h);
         let key = h.finish();
         if let Some(l) = cache.paragraphs.get(&key) {
@@ -410,16 +460,28 @@ impl Ctx<'_> {
         dx: f64,
         background: Option<[u8; 3]>,
     ) -> Vec<Unit> {
-        let family = family_of(self.fonts, style.family);
+        let name = style.family_name.as_deref();
+        let family = family_of(self.fonts, self.book, style.family, name);
+        let mut missing = Vec::new();
+        if let Some(n) = name.filter(|n| self.book.family(n).is_none()) {
+            missing.push(n.to_string());
+        }
         let mut links = Vec::new();
         let mut text_runs: Vec<TextRun> = runs
             .iter()
-            .map(|r| self.text_run(r, style, family, &mut links))
+            .map(|r| self.text_run(r, style, family, &mut links, &mut missing))
             .collect();
+        cache.missing.extend(missing);
         if text_runs.iter().all(|r| r.text.trim().is_empty()) {
             // An empty paragraph still takes a line (blank line in the source).
             text_runs = vec![TextRun::new(" ", family.regular)];
         }
+        let language = style
+            .language
+            .clone()
+            .filter(|l| !l.trim().is_empty())
+            .or_else(|| Some(self.doc.meta.language.clone()).filter(|l| !l.trim().is_empty()))
+            .unwrap_or_else(|| "en".to_string());
         let spec = ParagraphSpec {
             runs: text_runs,
             size: style.font_size.0,
@@ -432,6 +494,8 @@ impl Ctx<'_> {
                 t.color = style.color;
                 t
             }),
+            tabs: style.tabs.iter().map(|t| tab_of(t, &language)).collect(),
+            language,
         };
         let measure = (width - style.right_indent.0).max(1.0);
         let lines = self.compose(cache, &spec, measure);
@@ -809,7 +873,13 @@ fn shift_piece(p: Piece, dx: f64, dy: f64) -> Piece {
 
 /// Natural and minimum widths of a cell's text in points.
 fn measure_cell(ctx: &Ctx, cell: &pm_model::doc::TableCell, style: &ParagraphStyle) -> (f64, f64) {
-    let font = family_of(ctx.fonts, style.family).regular;
+    let font = family_of(
+        ctx.fonts,
+        ctx.book,
+        style.family,
+        style.family_name.as_deref(),
+    )
+    .regular;
     let f = ctx.book.get(font);
     let size = style.font_size.0;
     let space = f.to_pt(ctx.book.shape(font, " ").advance, size);
@@ -1429,6 +1499,7 @@ pub fn layout(
 ) -> LayoutResult {
     let setup = &doc.setup;
     let col0 = columns_for_page(setup, 0)[0];
+    cache.missing.clear();
 
     // Note numbering in reading order, footnotes and endnotes counted separately.
     let mut note_tags = HashMap::new();
@@ -1835,7 +1906,8 @@ mod tests {
     #[test]
     fn headings_are_never_stranded_at_column_bottom() {
         let src = sample_text(6);
-        let doc = Document::from_simple_markdown(setup("A6"), StyleSheet::book(Pt(9.0)), &src);
+        let doc =
+            Document::from_simple_markdown(setup("4 × 4 in"), StyleSheet::book(Pt(9.0)), &src);
         let (r, book, _) = run(&doc);
         let bold = load_bundled(&mut FontBook::default()).unwrap().serif.bold;
         let _ = book;
@@ -1869,7 +1941,7 @@ mod tests {
         let fonts = load_bundled(&mut book).unwrap();
         let mut cache = LayoutCache::default();
         let a4 = layout(&doc, &book, &fonts, &mut cache, &FlowOptions::default());
-        doc.setup = setup("A6");
+        doc.setup = setup("4 × 4 in");
         let a6 = layout(&doc, &book, &fonts, &mut cache, &FlowOptions::default());
         assert!(a6.pages.len() > a4.pages.len() * 2);
         // Back to A4: everything comes from the cache.
@@ -1883,7 +1955,8 @@ mod tests {
     #[test]
     fn page_limit_reports_overset() {
         let src = sample_text(3);
-        let doc = Document::from_simple_markdown(setup("A6"), StyleSheet::book(Pt(10.0)), &src);
+        let doc =
+            Document::from_simple_markdown(setup("4 × 4 in"), StyleSheet::book(Pt(10.0)), &src);
         let mut book = FontBook::default();
         let fonts = load_bundled(&mut book).unwrap();
         let mut cache = LayoutCache::default();
@@ -1985,7 +2058,7 @@ mod tests {
 
     #[test]
     fn tables_break_between_rows_and_repeat_the_header() {
-        let mut d = Document::new(setup("A6"), StyleSheet::book(Pt(10.0)));
+        let mut d = Document::new(setup("4 × 4 in"), StyleSheet::book(Pt(10.0)));
         let s = d.add_story();
         let mut rows = vec![TableRow {
             cells: vec![
@@ -2141,5 +2214,221 @@ mod tests {
         let id = d.stories[0].blocks[1].id;
         let (pg, area) = r.find_block(id).unwrap();
         assert_eq!(r.block_at(pg, area.x + 1.0, area.y + 1.0), Some(id));
+    }
+
+    fn body_fonts(r: &LayoutResult) -> std::collections::BTreeSet<FontId> {
+        r.pages
+            .iter()
+            .flat_map(|p| p.runs.iter())
+            .map(|g| g.font)
+            .collect()
+    }
+
+    #[test]
+    fn named_families_and_missing_font_substitution() {
+        let src = "Plain body text set in a family chosen by name.";
+        let mut styles = StyleSheet::book(Pt(10.0));
+        // Bundled fonts are registered by name, so this is machine-independent.
+        styles.body.family_name = Some("inter".into());
+        let doc = Document::from_simple_markdown(setup("A5"), styles.clone(), src);
+        let mut book = FontBook::default();
+        let fonts = load_bundled(&mut book).unwrap();
+        let mut cache = LayoutCache::default();
+        let opts = FlowOptions {
+            folios: false,
+            running_heads: false,
+            ..FlowOptions::default()
+        };
+        let r = layout(&doc, &book, &fonts, &mut cache, &opts);
+        assert_eq!(
+            body_fonts(&r).into_iter().collect::<Vec<_>>(),
+            vec![fonts.sans.regular]
+        );
+        assert!(cache.missing_fonts().is_empty());
+
+        // A family nobody has: generic fallback, and the name is reported.
+        styles.body.family_name = Some("Nonexistent Garamond".into());
+        styles.body.family = DocFamily::Mono;
+        let doc = Document::from_simple_markdown(setup("A5"), styles.clone(), src);
+        let r = layout(&doc, &book, &fonts, &mut cache, &opts);
+        assert_eq!(
+            body_fonts(&r).into_iter().collect::<Vec<_>>(),
+            vec![fonts.mono.regular]
+        );
+        assert_eq!(cache.missing_fonts(), vec!["Nonexistent Garamond"]);
+
+        // Once the family is available (here: registered), it is used and the
+        // report clears on the next layout.
+        book.register_family("Nonexistent Garamond", fonts.serif);
+        cache = LayoutCache::default();
+        let r = layout(&doc, &book, &fonts, &mut cache, &opts);
+        assert_eq!(
+            body_fonts(&r).into_iter().collect::<Vec<_>>(),
+            vec![fonts.serif.regular]
+        );
+        assert!(cache.missing_fonts().is_empty());
+
+        // Character styles can name families too; missing ones fall back to the paragraph's.
+        styles.body.family_name = None;
+        styles.body.family = DocFamily::Serif;
+        styles.char_styles.push(CharStyle {
+            name: "Label".into(),
+            family_name: Some("JetBrains Mono".into()),
+            ..CharStyle::default()
+        });
+        styles.char_styles.push(CharStyle {
+            name: "Lost".into(),
+            family_name: Some("Lost Sans".into()),
+            ..CharStyle::default()
+        });
+        let mut doc = Document::from_simple_markdown(setup("A5"), styles, "x");
+        doc.stories[0].blocks[0].runs = vec![
+            Run {
+                char_style: Some("Label".into()),
+                ..Run::plain("code ")
+            },
+            Run {
+                char_style: Some("Lost".into()),
+                ..Run::plain("lost ")
+            },
+            Run::plain("plain"),
+        ];
+        let r = layout(&doc, &book, &fonts, &mut cache, &opts);
+        let f = body_fonts(&r);
+        assert!(f.contains(&fonts.mono.regular) && f.contains(&fonts.serif.regular));
+        assert_eq!(f.len(), 2);
+        assert_eq!(cache.missing_fonts(), vec!["Lost Sans"]);
+    }
+
+    #[test]
+    fn tracking_and_baseline_shift_reach_the_display_list() {
+        let src = sample_text(1);
+        let styles = StyleSheet::book(Pt(10.0));
+        let plain = Document::from_simple_markdown(setup("A5"), styles.clone(), &src);
+        let (r0, book, _) = run(&plain);
+        let mut tracked = styles.clone();
+        tracked.body.tracking = 60.0;
+        let doc = Document::from_simple_markdown(setup("A5"), tracked, &src);
+        let (r1, _, _) = run(&doc);
+        let lines = |r: &LayoutResult| {
+            r.pages
+                .iter()
+                .map(|p| {
+                    let mut ys: Vec<u64> = p.runs.iter().map(|g| g.y.to_bits()).collect();
+                    ys.sort_unstable();
+                    ys.dedup();
+                    ys.len()
+                })
+                .sum::<usize>()
+        };
+        assert!(lines(&r1) > lines(&r0), "{} vs {}", lines(&r1), lines(&r0));
+        // Advances include tracking, so the PDF writer's TJ adjustments carry it.
+        let g = r1.pages[0]
+            .runs
+            .iter()
+            .find(|g| g.shaped.text == "text")
+            .unwrap();
+        let font = book.get(g.font);
+        let shaped: i32 = g.shaped.glyphs.iter().map(|x| x.x_advance).sum();
+        let natural: i32 = g
+            .shaped
+            .glyphs
+            .iter()
+            .map(|x| font.glyph_advance(x.id) as i32)
+            .sum();
+        let per_glyph = font.tracking_units(60.0) - 20; // allow for kerning
+        assert!(shaped >= natural + per_glyph * g.shaped.glyphs.len() as i32);
+
+        // Baseline shift: +3 pt moves the run up by 3 pt.
+        let mut styles = StyleSheet::book(Pt(10.0));
+        styles.char_styles.push(CharStyle {
+            name: "Up".into(),
+            baseline_shift: Some(3.0),
+            ..CharStyle::default()
+        });
+        let mut doc = Document::from_simple_markdown(setup("A5"), styles, "x");
+        doc.stories[0].blocks[0].runs = vec![
+            Run::plain("base "),
+            Run {
+                char_style: Some("Up".into()),
+                ..Run::plain("raised")
+            },
+        ];
+        let (r, _, _) = run(&doc);
+        let y = |t: &str| {
+            r.pages[0]
+                .runs
+                .iter()
+                .find(|g| g.shaped.text == t)
+                .unwrap()
+                .y
+        };
+        assert!((y("base") - y("raised") - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn paragraph_language_controls_hyphenation() {
+        let src = "Donaudampfschifffahrtsgesellschaft Silbentrennungsalgorithmus \
+                   Rechtsschutzversicherungsgesellschaften Nahrungsmittelunverträglichkeit \
+                   Geschwindigkeitsbegrenzung Haftpflichtversicherung";
+        let mut styles = StyleSheet::book(Pt(10.0));
+        styles.body.first_line_indent = Pt::ZERO;
+        let mut doc = Document::from_simple_markdown(setup("4 × 4 in"), styles.clone(), src);
+        doc.meta.language = "de-DE".into();
+        let (r, _, _) = run(&doc);
+        let hyphens = |r: &LayoutResult| {
+            r.pages
+                .iter()
+                .flat_map(|p| p.runs.iter())
+                .filter(|g| g.shaped.text == "-")
+                .count()
+        };
+        assert!(hyphens(&r) > 0);
+        // The paragraph's own language wins over the document's.
+        styles.body.language = Some("ja".into());
+        let mut doc = Document::from_simple_markdown(setup("4 × 4 in"), styles, src);
+        doc.meta.language = "de-DE".into();
+        let (r, _, _) = run(&doc);
+        assert_eq!(hyphens(&r), 0);
+    }
+
+    #[test]
+    fn table_of_contents_with_right_tab_and_dot_leaders() {
+        use pm_model::doc::{TabAlign as A, TabLeader as L, TabStop as T};
+        let mut styles = StyleSheet::book(Pt(10.0));
+        styles.body.first_line_indent = Pt::ZERO;
+        styles.body.align = DocAlign::Left;
+        let col = columns_for_page(&setup("A5"), 0)[0];
+        styles.body.tabs = vec![T {
+            position: Pt(col.w),
+            align: A::Right,
+            leader: L::Dots,
+            decimal: None,
+        }];
+        let doc = Document::from_simple_markdown(
+            setup("A5"),
+            styles,
+            "Introduction\t1\n\nThe longer second chapter\t23\n\nIndex\t301",
+        );
+        let opts = FlowOptions {
+            folios: false,
+            running_heads: false,
+            ..FlowOptions::default()
+        };
+        let mut book = FontBook::default();
+        let fonts = load_bundled(&mut book).unwrap();
+        let r = layout(&doc, &book, &fonts, &mut LayoutCache::default(), &opts);
+        let runs = &r.pages[0].runs;
+        for n in ["1", "23", "301"] {
+            let g = runs.iter().find(|g| g.shaped.text == n).unwrap();
+            let right = g.x + book.get(g.font).to_pt(g.shaped.advance, g.size);
+            assert!((right - col.right()).abs() < 1e-6, "{n} ends at {right}");
+        }
+        assert_eq!(
+            runs.iter()
+                .filter(|g| g.shaped.text.starts_with("..."))
+                .count(),
+            3
+        );
     }
 }

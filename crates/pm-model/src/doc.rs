@@ -371,6 +371,52 @@ pub struct ParagraphStyle {
     /// Minimum lines kept together at the bottom (orphans) / top (widows) of a frame.
     pub orphans: u8,
     pub widows: u8,
+    /// An installed or bundled family by name ("Garamond"), used instead of
+    /// `family` when available; `family` is the fallback (TYPO-01).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family_name: Option<String>,
+    /// BCP 47 language for hyphenation; `None` = the document language (TYPO-04).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Tab stops; empty = a stop every half inch (TYPO-06).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tabs: Vec<TabStop>,
+    /// Old-style figures (OpenType `onum`) where the font has them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub oldstyle_figures: bool,
+}
+
+/// How text lines up at a tab stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TabAlign {
+    #[default]
+    Left,
+    Center,
+    Right,
+    /// The decimal separator sits on the stop.
+    Decimal,
+}
+
+/// What fills the space before the text at a tab stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TabLeader {
+    #[default]
+    None,
+    Dots,
+    Dashes,
+    Underline,
+}
+
+/// A tab stop (TYPO-06), measured from the left edge of the text column.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TabStop {
+    pub position: Pt,
+    pub align: TabAlign,
+    pub leader: TabLeader,
+    /// Character aligned by a decimal tab; `None` = the language's separator.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decimal: Option<char>,
 }
 
 impl Default for ParagraphStyle {
@@ -395,6 +441,10 @@ impl Default for ParagraphStyle {
             tracking: 0.0,
             orphans: 2,
             widows: 2,
+            family_name: None,
+            language: None,
+            tabs: Vec::new(),
+            oldstyle_figures: false,
         }
     }
 }
@@ -423,6 +473,18 @@ pub struct CharStyle {
     pub family: Option<Family>,
     /// Size relative to the paragraph, e.g. 0.9.
     pub scale: Option<f32>,
+    /// Installed or bundled family by name, over `family` (TYPO-01).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub family_name: Option<String>,
+    /// Letter spacing in thousandths of an em; replaces the paragraph's (TYPO-02).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tracking: Option<f32>,
+    /// Baseline shift in points, positive = up (TYPO-02).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_shift: Option<f32>,
+    /// Old-style figures (OpenType `onum`; TYPO-07).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oldstyle_figures: Option<bool>,
 }
 
 /// Role → style mapping for a document (STY-03) plus named styles.
@@ -567,6 +629,33 @@ impl StyleSheet {
 
     pub fn char_style(&self, name: &str) -> Option<&CharStyle> {
         self.char_styles.iter().find(|s| s.name == name)
+    }
+
+    /// Every font family named by a paragraph or character style, sorted and
+    /// unique — the fonts to load before layout (TYPO-01, TYPO-26).
+    pub fn family_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = [
+            &self.body,
+            &self.list_item,
+            &self.quote,
+            &self.caption,
+            &self.code,
+            &self.footnote,
+            &self.table_cell,
+        ]
+        .into_iter()
+        .chain(self.headings.iter())
+        .chain(self.custom.iter().map(|s| &s.style))
+        .filter_map(|s| s.family_name.clone())
+        .chain(
+            self.char_styles
+                .iter()
+                .filter_map(|c| c.family_name.clone()),
+        )
+        .collect();
+        v.sort_by_key(|n| n.to_lowercase());
+        v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        v
     }
 }
 
@@ -860,6 +949,56 @@ mod tests {
 
     fn setup() -> PageSetup {
         PageSetup::for_preset(&find_preset("A5").unwrap())
+    }
+
+    #[test]
+    fn typography_fields_default_and_round_trip() {
+        // Old files without the new fields still load.
+        let old = r#"{"family":"Sans","font_size":11.0}"#;
+        let s: ParagraphStyle = serde_json::from_str(old).unwrap();
+        assert_eq!(s.family_name, None);
+        assert!(s.tabs.is_empty());
+        // Defaults are not written out.
+        let json = serde_json::to_string(&ParagraphStyle::default()).unwrap();
+        assert!(!json.contains("family_name") && !json.contains("tabs"));
+
+        let mut s = ParagraphStyle {
+            family_name: Some("Garamond".into()),
+            language: Some("de-DE".into()),
+            oldstyle_figures: true,
+            ..ParagraphStyle::default()
+        };
+        s.tabs.push(TabStop {
+            position: Pt(200.0),
+            align: TabAlign::Right,
+            leader: TabLeader::Dots,
+            decimal: None,
+        });
+        let back: ParagraphStyle =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+
+        let c = CharStyle {
+            name: "Spaced".into(),
+            tracking: Some(50.0),
+            baseline_shift: Some(2.0),
+            family_name: Some("Inter".into()),
+            ..CharStyle::default()
+        };
+        let back: CharStyle = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(back, c);
+
+        let mut sheet = StyleSheet::book(Pt(10.0));
+        sheet.headings[0].family_name = Some("Inter".into());
+        sheet.body.family_name = Some("garamond".into());
+        sheet.char_styles.push(c);
+        sheet.custom.push(NamedStyle {
+            name: "x".into(),
+            based_on: None,
+            next: None,
+            style: s,
+        });
+        assert_eq!(sheet.family_names(), vec!["garamond", "Inter"]);
     }
 
     #[test]

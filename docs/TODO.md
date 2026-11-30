@@ -195,13 +195,13 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 
 ### Typography
 
-- [ ] **TYPO-01** Font discovery from the system; embedded default open-licence font set; missing-font dialog with substitution. — ◐ PARTIAL: bundled Source Serif 4, Inter, JetBrains Mono (OFL); no system font discovery
-- [ ] **TYPO-02** Character formatting: family, style, size, leading, colour, tracking, kerning (metrics), baseline shift, caps/small caps, super/subscript, underline, strikethrough. — ◐ PARTIAL: bold/italic/underline/strike/super/sub/small caps/colour in model and layout; no per-run UI, no tracking/baseline-shift controls
-- [ ] **TYPO-03** Paragraph formatting: alignment, indents, space before/after, keep options, hyphenation on/off, language. — ◐ PARTIAL: alignment, indents, spacing, keep options, hyphenation in the Styles tab; language per paragraph missing
-- [ ] **TYPO-04** Hyphenation dictionaries for the launch languages (set by D8); per-paragraph language. — ◐ PARTIAL: English only
-- [ ] **TYPO-05** Smart punctuation on import and while typing (quotes, dashes, ellipsis, non-breaking spaces before units).
-- [ ] **TYPO-06** Tabs with alignment and leaders.
-- [ ] **TYPO-07** Unicode throughout; OpenType ligatures and kerning on by default. — ◐ PARTIAL: kerning + ligatures via rustybuzz; fonts are Latin subsets
+- [ ] **TYPO-01** Font discovery from the system; embedded default open-licence font set; missing-font dialog with substitution. — ◐ PARTIAL: bundled Source Serif 4, Inter, JetBrains Mono (OFL), also registered by name; system discovery via fontdb (`FontBook::system_families`, `load_family`, TTC faces extracted); `family_name` on paragraph/char styles with generic fallback and `LayoutCache::missing_fonts()`. Missing: font picker + missing-font dialog in the app; PDF embedding of CFF (.otf) faces (`Font::is_cff`)
+- [ ] **TYPO-02** Character formatting: family, style, size, leading, colour, tracking, kerning (metrics), baseline shift, caps/small caps, super/subscript, underline, strikethrough. — ◐ PARTIAL: bold/italic/underline/strike/super/sub/small caps/colour, paragraph + char-style tracking (in glyph advances, so breaking/screen/PDF agree) and char-style baseline shift in model and layout; no per-run UI, no tracking/baseline-shift controls
+- [ ] **TYPO-03** Paragraph formatting: alignment, indents, space before/after, keep options, hyphenation on/off, language. — ◐ PARTIAL: alignment, indents, spacing, keep options, hyphenation in the Styles tab; `ParagraphStyle.language` in the model (no UI yet)
+- [ ] **TYPO-04** Hyphenation dictionaries for the launch languages (set by D8); per-paragraph language. — ◐ PARTIAL: 22 languages via hypher (en de fr es it pt nl sv da nb fi pl cs sk sl hr hu ru uk tr el ca), `ParagraphStyle.language` → document language → English; missing: language dropdown in the app (`pm_text::lang::HYPHENATION_LANGUAGES`)
+- [ ] **TYPO-05** Smart punctuation on import and while typing (quotes, dashes, ellipsis, non-breaking spaces before units). — ◐ PARTIAL: `pm_text::smart_punctuation(text, lang)` (language-aware quotes, apostrophes/decades, primes, dashes, ellipsis, NBSP before units, French spacing); the composer never breaks at no-break spaces; missing: app hooks (import option, while typing)
+- [ ] **TYPO-06** Tabs with alignment and leaders. — ◐ PARTIAL: `ParagraphStyle.tabs` (left/centre/right/decimal, dot/dash/underline leaders, default every 0.5 in) in the composer; ragged lines re-measure tabs per line, justified lines treat them as fixed boxes; missing: tab ruler/editor UI
+- [ ] **TYPO-07** Unicode throughout; OpenType ligatures and kerning on by default. — ◐ PARTIAL: kerning, liga, calt via rustybuzz (kept over HarfRust: not drop-in); real small caps (`smcp`) when the font has them, else fake; old-style figures (`onum`) on paragraph/char styles; bundled fonts are Latin subsets (no smcp/onum)
 
 ### Images
 
