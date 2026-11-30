@@ -139,6 +139,10 @@ pub struct App {
     allow_close: bool,
     pub(crate) export_dialog: Option<ExportDialog>,
     pub(crate) margins_linked: bool,
+    /// Installed font families, scanned on a worker thread at start-up.
+    pub(crate) system_fonts: Arc<Mutex<Option<Vec<String>>>>,
+    pub(crate) missing_fonts: Vec<String>,
+    pub(crate) font_search: String,
     pub(crate) bleed_per_side: bool,
     pub(crate) preset_name: String,
 }
@@ -240,6 +244,19 @@ impl App {
             allow_close: false,
             export_dialog: None,
             margins_linked: false,
+            system_fonts: {
+                let slot = Arc::new(Mutex::new(None));
+                let s2 = slot.clone();
+                std::thread::spawn(move || {
+                    let fams = FontBook::system_families();
+                    if let Ok(mut g) = s2.lock() {
+                        *g = Some(fams);
+                    }
+                });
+                slot
+            },
+            missing_fonts: Vec::new(),
+            font_search: String::new(),
             bleed_per_side: false,
             preset_name: String::new(),
         };
@@ -269,6 +286,13 @@ impl App {
 
     pub(crate) fn relayout(&mut self) {
         let t = Instant::now();
+        // Load any installed families the styles name (TYPO-01); missing ones fall
+        // back to the generic family and are reported by the cache.
+        for name in self.doc.styles.family_names() {
+            if self.book.family(&name).is_none() {
+                let _ = self.book.load_family(&name);
+            }
+        }
         self.layout = layout(
             &self.doc,
             &self.book,
@@ -277,6 +301,7 @@ impl App {
             &FlowOptions::default(),
         );
         self.layout_ms = t.elapsed().as_secs_f64() * 1000.0;
+        self.missing_fonts = self.cache.missing_fonts();
         self.generation += 1;
         self.canvas.invalidate();
         self.canvas.current_page = self
@@ -627,8 +652,23 @@ impl App {
         if b.text() == e.buffer {
             return;
         }
-        let runs = replace_text(&b.runs, &e.buffer);
+        let typed = if self.settings.smart_quotes && b.role != Role::Code {
+            let lang = if self.doc.meta.language.is_empty() {
+                "en"
+            } else {
+                self.doc.meta.language.as_str()
+            };
+            pm_text::smart_punctuation(&e.buffer, lang)
+        } else {
+            e.buffer.clone()
+        };
+        let runs = replace_text(&b.runs, &typed);
         let (id, group) = (e.block, e.group.clone());
+        if typed != e.buffer {
+            if let Some(ed) = &mut self.editing {
+                ed.buffer = typed;
+            }
+        }
         self.apply_grouped("Edit text", &group, Command::SetRuns { block: id, runs });
     }
 
@@ -950,6 +990,22 @@ impl App {
         let Imported {
             mut doc, report, ..
         } = imported;
+        if self.settings.smart_quotes_on_import {
+            let lang = if doc.meta.language.is_empty() {
+                "en".to_string()
+            } else {
+                doc.meta.language.clone()
+            };
+            for b in doc.stories.iter_mut().flat_map(|s| s.blocks.iter_mut()) {
+                if b.role != Role::Code {
+                    for r in &mut b.runs {
+                        if !r.emphasis.code {
+                            r.text = pm_text::smart_punctuation(&r.text, &lang);
+                        }
+                    }
+                }
+            }
+        }
         // Lay it out at the current page size with a suggested template (AI-04 rules).
         let s = pm_ai::suggest_layout_rules(&doc, doc.setup.size);
         if let Ok(inv) = s.to_command(&doc).apply(&mut doc) {

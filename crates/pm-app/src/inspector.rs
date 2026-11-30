@@ -372,6 +372,62 @@ impl App {
         }
     }
 
+    /// Installed families (bundled first), once the background scan is done.
+    fn font_list(&self) -> Vec<String> {
+        let mut v: Vec<String> = vec![
+            "Source Serif 4".into(),
+            "Inter".into(),
+            "JetBrains Mono".into(),
+        ];
+        if let Ok(g) = self.system_fonts.lock() {
+            if let Some(f) = g.as_ref() {
+                v.extend(
+                    f.iter()
+                        .filter(|n| !v.contains(n))
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        v
+    }
+
+    /// Missing-font notice with substitution (TYPO-01).
+    fn missing_fonts_section(&mut self, ui: &mut Ui) {
+        let pal = *self.palette();
+        if self.missing_fonts.is_empty() {
+            return;
+        }
+        let missing = self.missing_fonts.clone();
+        egui::Frame::new().fill(pal.field).corner_radius(CornerRadius::same(8)).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            section_title(ui, "Missing fonts", &pal);
+            for name in missing {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&name).small().color(pal.warn));
+                    if ui.link(RichText::new("Use the template font").small()).clicked() {
+                        let mut s = self.doc.styles.clone();
+                        let fix = |o: &mut Option<String>| {
+                            if o.as_deref() == Some(name.as_str()) {
+                                *o = None;
+                            }
+                        };
+                        fix(&mut s.body.family_name);
+                        s.headings.iter_mut().for_each(|h| fix(&mut h.family_name));
+                        for p in [&mut s.list_item, &mut s.quote, &mut s.caption, &mut s.code, &mut s.footnote, &mut s.table_cell] {
+                            fix(&mut p.family_name);
+                        }
+                        s.custom.iter_mut().for_each(|c| fix(&mut c.style.family_name));
+                        s.char_styles.iter_mut().for_each(|c| fix(&mut c.family_name));
+                        self.apply("Replace missing font", Command::SetStyles(Box::new(s)));
+                    }
+                });
+            }
+            hint(ui, "Text using these fonts is shown in the template's font until they are installed.", &pal);
+        });
+        ui.add_space(12.0);
+    }
+
     // ---- selected page item ---------------------------------------------------
 
     /// Frame/shape/image properties (UI-05, IMG-03).
@@ -691,6 +747,7 @@ impl App {
 
     fn design_tab(&mut self, ui: &mut Ui) {
         let pal = *self.palette();
+        self.missing_fonts_section(ui);
         self.review_section(ui);
 
         section_title(ui, "Template", &pal);
@@ -791,6 +848,49 @@ impl App {
         if size != before && before > 0.0 {
             let styles = templates::scaled(&self.doc.styles, size / before);
             self.set_styles("Text size", "body-size", styles);
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let current = self.doc.meta.language.clone();
+            let label = pm_text::lang::HYPHENATION_LANGUAGES
+                .iter()
+                .find(|(t, _)| current.starts_with(*t))
+                .map(|(_, n)| n.to_string())
+                .unwrap_or_else(|| "English".into());
+            let mut pick = None;
+            egui::ComboBox::from_id_salt("doc-lang")
+                .width(ui.available_width())
+                .selected_text(format!("Language: {label}"))
+                .show_ui(ui, |ui| {
+                    for (tag, name) in pm_text::lang::HYPHENATION_LANGUAGES {
+                        if ui
+                            .selectable_label(current.starts_with(*tag), *name)
+                            .clicked()
+                        {
+                            pick = Some(tag.to_string());
+                        }
+                    }
+                });
+            if let Some(tag) = pick {
+                let mut m = self.doc.meta.clone();
+                m.language = tag;
+                self.apply("Language", Command::SetMeta(Box::new(m)));
+            }
+        });
+        if ui
+            .checkbox(
+                &mut self.settings.smart_quotes,
+                "Smart quotes and dashes while typing",
+            )
+            .changed()
+        {
+            self.settings.save();
+        }
+        if ui
+            .checkbox(&mut self.settings.smart_quotes_on_import, "…and on import")
+            .changed()
+        {
+            self.settings.save();
         }
     }
 
@@ -1345,7 +1445,10 @@ impl App {
             return;
         };
         let before = st.clone();
-        style_editor(ui, st, &pal);
+        let fonts = self.font_list();
+        let mut search = std::mem::take(&mut self.font_search);
+        style_editor(ui, st, &pal, &fonts, &mut search);
+        self.font_search = search;
         if *st != before {
             self.set_styles("Edit style", &format!("style-{target}"), sheet);
         }
@@ -1364,7 +1467,10 @@ impl App {
         let mut sheet = self.doc.styles.clone();
         let mut changed = false;
         let mut remove = None;
+        let fonts = self.font_list();
+        let mut search = std::mem::take(&mut self.font_search);
         for (i, cs) in sheet.char_styles.iter_mut().enumerate() {
+            let before_font = cs.family_name.clone();
             egui::Frame::new()
                 .fill(pal.field)
                 .corner_radius(CornerRadius::same(6))
@@ -1414,6 +1520,17 @@ impl App {
                             }
                         }
                     });
+                    font_picker(
+                        ui,
+                        &format!("cs-font-{i}"),
+                        &mut cs.family_name,
+                        &fonts,
+                        &mut search,
+                        &pal,
+                    );
+                    if cs.family_name != before_font {
+                        changed = true;
+                    }
                     ui.horizontal(|ui| {
                         let mut has_color = cs.color.is_some();
                         if ui.checkbox(&mut has_color, "Colour").changed() {
@@ -1426,6 +1543,36 @@ impl App {
                                 *c = [col.r(), col.g(), col.b()];
                                 changed = true;
                             }
+                        }
+                        let mut tr = cs.tracking.unwrap_or(0.0) as f64;
+                        if ui
+                            .add(
+                                DragValue::new(&mut tr)
+                                    .range(-200.0..=1000.0)
+                                    .speed(1.0)
+                                    .prefix("Track ")
+                                    .suffix("‰"),
+                            )
+                            .on_hover_text("Tracking in thousandths of an em")
+                            .changed()
+                        {
+                            cs.tracking = (tr.abs() > 0.01).then_some(tr as f32);
+                            changed = true;
+                        }
+                        let mut bs = cs.baseline_shift.unwrap_or(0.0) as f64;
+                        if ui
+                            .add(
+                                DragValue::new(&mut bs)
+                                    .range(-50.0..=50.0)
+                                    .speed(0.1)
+                                    .prefix("Shift ")
+                                    .suffix(" pt"),
+                            )
+                            .on_hover_text("Baseline shift")
+                            .changed()
+                        {
+                            cs.baseline_shift = (bs.abs() > 0.001).then_some(bs as f32);
+                            changed = true;
                         }
                         let mut scale = cs.scale.unwrap_or(1.0) as f64 * 100.0;
                         if ui
@@ -1446,6 +1593,7 @@ impl App {
                 });
             ui.add_space(4.0);
         }
+        self.font_search = search;
         if let Some(i) = remove {
             let name = sheet.char_styles.remove(i).name;
             let mut cmds = vec![Command::SetStyles(Box::new(sheet.clone()))];
@@ -1763,7 +1911,14 @@ fn template_glyph(ui: &Ui, r: egui::Rect, name: &str, c: egui::Color32) {
     }
 }
 
-fn style_editor(ui: &mut Ui, st: &mut ParagraphStyle, pal: &crate::theme::Palette) {
+fn style_editor(
+    ui: &mut Ui,
+    st: &mut ParagraphStyle,
+    pal: &crate::theme::Palette,
+    fonts: &[String],
+    search: &mut String,
+) {
+    font_picker(ui, "para-font", &mut st.family_name, fonts, search, pal);
     ui.horizontal(|ui| {
         for (f, l) in [
             (Family::Serif, "Serif"),
@@ -1820,6 +1975,52 @@ fn style_editor(ui: &mut Ui, st: &mut ParagraphStyle, pal: &crate::theme::Palett
         ui.checkbox(&mut st.keep_together, "Keep lines together");
         ui.checkbox(&mut st.break_before, "New page");
     });
+    ui.horizontal(|ui| {
+        let mut tr = st.tracking as f64;
+        if ui
+            .add(
+                DragValue::new(&mut tr)
+                    .range(-200.0..=1000.0)
+                    .speed(1.0)
+                    .prefix("Tracking  ")
+                    .suffix(" /1000 em"),
+            )
+            .on_hover_text("Letter spacing (TYPO-02)")
+            .changed()
+        {
+            st.tracking = tr as f32;
+        }
+    });
+    ui.horizontal(|ui| {
+        let current = st.language.clone().unwrap_or_default();
+        let label = if current.is_empty() {
+            "Document language".to_string()
+        } else {
+            pm_text::lang::HYPHENATION_LANGUAGES
+                .iter()
+                .find(|(t, _)| *t == current)
+                .map(|(_, n)| n.to_string())
+                .unwrap_or(current.clone())
+        };
+        egui::ComboBox::from_id_salt("para-lang")
+            .width(150.0)
+            .selected_text(label)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(current.is_empty(), "Document language")
+                    .clicked()
+                {
+                    st.language = None;
+                }
+                for (tag, name) in pm_text::lang::HYPHENATION_LANGUAGES {
+                    if ui.selectable_label(current == *tag, *name).clicked() {
+                        st.language = Some(tag.to_string());
+                    }
+                }
+            });
+        ui.checkbox(&mut st.oldstyle_figures, "Old-style figures");
+    });
+    tab_editor(ui, st, pal);
     let mut c = egui::Color32::from_rgb(st.color[0], st.color[1], st.color[2]);
     ui.horizontal(|ui| {
         if ui.color_edit_button_srgba(&mut c).changed() {
@@ -1827,4 +2028,128 @@ fn style_editor(ui: &mut Ui, st: &mut ParagraphStyle, pal: &crate::theme::Palett
         }
         hint(ui, "Colour", pal);
     });
+}
+
+/// Searchable font family picker; `None` = the style's generic family.
+fn font_picker(
+    ui: &mut Ui,
+    id: &str,
+    value: &mut Option<String>,
+    fonts: &[String],
+    search: &mut String,
+    pal: &crate::theme::Palette,
+) {
+    let label = value.clone().unwrap_or_else(|| "Template font".into());
+    egui::ComboBox::from_id_salt(id)
+        .width(ui.available_width())
+        .height(360.0)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            ui.add(
+                egui::TextEdit::singleline(search)
+                    .hint_text("Search fonts")
+                    .desired_width(f32::INFINITY),
+            );
+            if ui
+                .selectable_label(value.is_none(), "Template font")
+                .clicked()
+            {
+                *value = None;
+            }
+            let q = search.to_lowercase();
+            let mut shown = 0;
+            for f in fonts
+                .iter()
+                .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
+            {
+                if ui
+                    .selectable_label(value.as_deref() == Some(f.as_str()), f)
+                    .clicked()
+                {
+                    *value = Some(f.clone());
+                }
+                shown += 1;
+                if shown > 300 {
+                    break;
+                }
+            }
+            if fonts.len() <= 3 {
+                ui.label(
+                    RichText::new("Scanning installed fonts…")
+                        .small()
+                        .color(pal.muted),
+                );
+            }
+        });
+}
+
+/// Tab stops with alignment and leaders (TYPO-06).
+fn tab_editor(ui: &mut Ui, st: &mut ParagraphStyle, pal: &crate::theme::Palette) {
+    use pm_model::doc::{TabAlign, TabLeader, TabStop};
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Tabs").small().color(pal.muted));
+        if ui.small_button("+ Add").clicked() {
+            let next = st.tabs.last().map(|t| t.position.0 + 72.0).unwrap_or(72.0);
+            st.tabs.push(TabStop {
+                position: Pt(next),
+                align: TabAlign::Left,
+                leader: TabLeader::None,
+                decimal: None,
+            });
+        }
+        if st.tabs.is_empty() {
+            ui.label(RichText::new("every ½ in").small().color(pal.faint));
+        }
+    });
+    let mut remove = None;
+    for (i, t) in st.tabs.iter_mut().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let mut p = t.position.0;
+            if ui
+                .add(
+                    DragValue::new(&mut p)
+                        .range(0.0..=2000.0)
+                        .speed(0.5)
+                        .suffix(" pt"),
+                )
+                .changed()
+            {
+                t.position = Pt(p);
+            }
+            for (a, l) in [
+                (TabAlign::Left, "L"),
+                (TabAlign::Center, "C"),
+                (TabAlign::Right, "R"),
+                (TabAlign::Decimal, "."),
+            ] {
+                if chip(ui, l, t.align == a, pal)
+                    .on_hover_text(format!("{a:?} tab"))
+                    .clicked()
+                {
+                    t.align = a;
+                }
+            }
+            for (ld, l) in [
+                (TabLeader::None, "—"),
+                (TabLeader::Dots, "…"),
+                (TabLeader::Dashes, "--"),
+                (TabLeader::Underline, "_"),
+            ] {
+                if chip(ui, l, t.leader == ld, pal)
+                    .on_hover_text(format!("Leader: {ld:?}"))
+                    .clicked()
+                {
+                    t.leader = ld;
+                }
+            }
+            if ui.small_button("×").clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        st.tabs.remove(i);
+    }
 }

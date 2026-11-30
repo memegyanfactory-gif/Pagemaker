@@ -17,6 +17,10 @@ pub struct Settings {
     pub show_guides: bool,
     /// Page sizes saved by the user (PAGE-09): name, width and height in points.
     pub custom_presets: Vec<(String, f64, f64)>,
+    /// Curly quotes, dashes and ellipses while typing (TYPO-05).
+    pub smart_quotes: bool,
+    /// Also convert straight quotes in imported text.
+    pub smart_quotes_on_import: bool,
 }
 
 impl Default for Settings {
@@ -29,6 +33,8 @@ impl Default for Settings {
             monthly_cap_usd: Some(20.0),
             show_guides: true,
             custom_presets: Vec::new(),
+            smart_quotes: true,
+            smart_quotes_on_import: false,
         }
     }
 }

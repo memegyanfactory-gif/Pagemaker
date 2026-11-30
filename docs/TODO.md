@@ -19,6 +19,8 @@
 > - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
 > - Tests: **221 passing** + 9 known-bug tests being fixed (`cargo test --workspace`).
 >
+> **Next big piece: Manuscript autopilot** (section MAN below, plan in `docs/ai-manuscript-plan.md`).
+>
 > **Not finished / next steps, in order:**
 > 1. ~~PDF import~~ — done and merged (pm-pdfin); end-to-end test exports the sample to PDF and re-imports it in the app.
 > 2. ~~Click-test the new UI~~ — done with headless egui_kittest tests (`cargo test -p pm-app`; set `PM_UI_SHOTS=1` for screenshots in `target/ui-shots/`). They found and fixed: shortcuts dead after clicking a button, a missing-glyph button.
@@ -256,6 +258,54 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 - [ ] **TEST-07** Performance budgets in CI: keystroke under 16 ms, 100-page re-flow under 200 ms, 300-page open under 3 s. — ◐ PARTIAL: release-only perf tests (107-page reflow 22 ms, 319-page layout 78 ms); keystroke latency not measured
 - [ ] **TEST-08** File round-trip and migration tests; fuzzing of the importers against malformed files. — ◐ PARTIAL: file round-trip, migration framework, mutation fuzzing of all importers (100k files, no panics); no cargo-fuzz
 - [ ] **TEST-09** Usability test with five target users performing the killer flow unaided.
+
+---
+
+## Manuscript autopilot (MAN)
+
+_Owner request 2026-11-30 — upload a manuscript; the AI understands and categorises everything, explains words at the foot of the page, applies conventions such as italics, can research how manuscripts like it are typeset online, then lays it out automatically. Full plan: [`ai-manuscript-plan.md`](./ai-manuscript-plan.md). This is the next big piece of work after the current Phase 1 gaps._
+
+**Foundations**
+- [ ] **MAN-01** `StylePack` type in pm-model (serde, versioned) and `apply_style_pack(doc, pack) -> Command`.
+- [ ] **MAN-02** Sections: front matter / body / back matter, with page-number restart and roman numerals (PAGE-23 folded in).
+- [ ] **MAN-03** Character styles for inline kinds (Foreign, Title, Term, Thought, Emphasis, Abbreviation), created by packs; layout already supports character styles.
+- [ ] **MAN-04** Chapter openers: start on recto, sink, drop cap (LAY-28), small caps first line; scene-break ornament block.
+
+**Understanding**
+- [ ] **MAN-10** `pm-ai::manuscript` pass: chapter batching, running manuscript profile, ID and offset labelling with JSON-schema output.
+- [ ] **MAN-11** Book structure detection (parts, chapters, epigraphs, scene breaks, front and back matter).
+- [ ] **MAN-12** Block semantics (dialogue, letters, verse, recipes, sidebars, lists, quotes).
+- [ ] **MAN-13** Inline semantics as offset ranges mapped to character styles; validator: offsets in range, no overlaps conflicting, text unchanged.
+- [ ] **MAN-14** Gloss suggestions: term, offset, a draft definition, and placement (footnote, endnote or glossary); never inserted without acceptance.
+- [ ] **MAN-15** Editorial markers and comments detection; kept out of print.
+- [ ] **MAN-16** Consistency suggestions (AI-24 subset).
+- [ ] **MAN-17** Rules-only fallback: scene breaks, `CHAPTER n` patterns, `*word*` emphasis and common markers without AI.
+
+**Style**
+- [ ] **MAN-20** Ten built-in style packs (listed above), with tests that each lays out the sample manuscripts cleanly at its trim sizes.
+- [ ] **MAN-21** "Research online": web-search-backed pack builder (Claude web search tool) returning rules plus citations; injection-safe prompt; cost cap.
+- [ ] **MAN-22** Pack editor UI: every rule with its source; save and load packs (`.pmstyle`).
+- [ ] **MAN-23** Genre and trim auto-suggestion from the manuscript profile (extends AI-04).
+- [ ] **MAN-24** Notes policy: footnotes, chapter endnotes, book endnotes or glossary, switchable after the fact.
+
+**Apply and layout**
+- [ ] **MAN-30** One "Typeset" command chaining all stages, with progress, cancel and a per-stage cost and time readout.
+- [ ] **MAN-31** Glossary block generation (back matter) from accepted glosses.
+- [ ] **MAN-32** Table of contents generation from chapters (EXP-30 folded in).
+- [ ] **MAN-33** Polish loop (deterministic fixes first, then the assistant with layout facts), with a round cap.
+- [ ] **MAN-34** Re-typeset after edits: changing the pack or trim re-applies everything in one step, keeping accepted suggestions.
+- [ ] **MAN-35** Keep the original manuscript inside the file (already done: FILE-03) for "show original".
+
+**Review UI**
+- [ ] **MAN-50** "Typeset this manuscript" sheet with the five options and AI-chosen defaults.
+- [ ] **MAN-51** Manuscript report panel: grouped findings, toggles, "Show me", accept all / one by one.
+- [ ] **MAN-52** Suggestion marks on the canvas (gloss, italic, consistency), with an accept/reject popover.
+- [ ] **MAN-53** Privacy and cost preview before sending; works with the existing monthly cap.
+
+**Quality**
+- [ ] **MAN-60** Manuscript corpus in pm-eval: generated novels, memoirs and academic chapters with ground-truth front matter, scene breaks, foreign words, terms and editorial markers.
+- [ ] **MAN-61** Metrics: structure F1, inline-kind F1, gloss precision (human-rated sample), "no text changed" (must be 100%), layout checks clean at 4 trims.
+- [ ] **MAN-62** Live evaluation (ignored test, needs a key): cost and time per 100 pages.
 
 ---
 
