@@ -374,3 +374,132 @@ fn preview_guides_and_custom_preset() {
         .iter()
         .any(|p| p.group == "Custom" && p.name == "Zine"));
 }
+
+fn drag(h: &mut Harness<App>, from: Pos2, to: Pos2) {
+    let btn = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.input_mut().events.push(Event::PointerMoved(from));
+    h.run_steps(2);
+    h.input_mut().events.push(btn(from, true));
+    h.run_steps(2);
+    for k in 1..=6 {
+        let t = k as f32 / 6.0;
+        h.input_mut()
+            .events
+            .push(Event::PointerMoved(from + (to - from) * t));
+        h.run_steps(1);
+    }
+    h.input_mut().events.push(btn(to, false));
+    h.run_steps(4);
+}
+
+/// Screen position of a point given in page coordinates (points).
+fn page_point(h: &Harness<App>, page: usize, x: f64, y: f64) -> Pos2 {
+    let r = h
+        .state()
+        .canvas
+        .screen_rect(
+            page,
+            pm_layout::Rect {
+                x,
+                y,
+                w: 0.0,
+                h: 0.0,
+            },
+        )
+        .unwrap();
+    r.min
+}
+
+#[test]
+fn manual_frames_shapes_threading() {
+    use crate::canvas::Tool;
+    use pm_model::items::ItemKind;
+    let mut h = harness();
+    open_sample(&mut h);
+    // Draw a text frame on page 1 with the Frame tool.
+    h.state_mut().canvas.tool = Tool::Frame;
+    let a = page_point(&h, 0, 60.0, 360.0);
+    let b = page_point(&h, 0, 220.0, 440.0);
+    drag(&mut h, a, b);
+    let frame = h.state().doc.items.last().cloned().expect("frame created");
+    let ItemKind::Text { story, .. } = frame.kind else {
+        panic!("text frame")
+    };
+    assert!(
+        h.state().editing.is_some(),
+        "typing starts in the new frame"
+    );
+    // Type a lot so the frame overflows.
+    let long = "Sidebar text flows inside its own frame. ".repeat(12);
+    h.run_steps(3);
+    h.input_mut().events.push(Event::Text(long));
+    h.run_steps(4);
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(
+        h.state()
+            .layout
+            .story_overset
+            .iter()
+            .any(|(s, _)| *s == story),
+        "overset"
+    );
+    shot(&mut h, "18-frame-overset");
+    // Loaded cursor: click the red marker, draw the continuation frame on page 2.
+    let fr = h.state().layout.pages[0]
+        .frames
+        .iter()
+        .find(|f| f.story == Some(story))
+        .unwrap()
+        .rect;
+    let marker = page_point(&h, 0, fr.x + fr.w / 2.0, fr.bottom());
+    click_at(&mut h, marker, false);
+    assert_eq!(h.state().canvas.loaded, Some(story));
+    let c = page_point(&h, 1, 60.0, 80.0);
+    let d = page_point(&h, 1, 300.0, 400.0);
+    drag(&mut h, c, d);
+    assert_eq!(h.state().doc.frames_of(story).len(), 2);
+    assert!(
+        h.state()
+            .layout
+            .story_overset
+            .iter()
+            .all(|(s, _)| *s != story),
+        "continuation absorbed the overset"
+    );
+    shot(&mut h, "19-threaded");
+    // A rectangle, moved by dragging and resized from its corner handle.
+    h.state_mut().canvas.tool = Tool::Rect;
+    let e = page_point(&h, 0, 60.0, 460.0);
+    let f = page_point(&h, 0, 160.0, 520.0);
+    drag(&mut h, e, f);
+    let rect_id = h.state().doc.items.last().unwrap().id;
+    assert!(matches!(
+        h.state().doc.item(rect_id).unwrap().kind,
+        ItemKind::Rect { .. }
+    ));
+    assert_eq!(h.state().selected_item, Some(rect_id));
+    let mid = page_point(&h, 0, 110.0, 490.0);
+    let to = page_point(&h, 0, 130.0, 500.0);
+    drag(&mut h, mid, to);
+    let r1 = h.state().doc.item(rect_id).unwrap().rect;
+    assert!(
+        (r1[0] - 80.0).abs() < 2.0 && (r1[1] - 470.0).abs() < 2.0,
+        "moved: {r1:?}"
+    );
+    let corner = page_point(&h, 0, r1[0] + r1[2], r1[1] + r1[3]);
+    let out = page_point(&h, 0, r1[0] + r1[2] + 30.0, r1[1] + r1[3] + 20.0);
+    drag(&mut h, corner, out);
+    let r2 = h.state().doc.item(rect_id).unwrap().rect;
+    assert!((r2[2] - (r1[2] + 30.0)).abs() < 2.0, "resized: {r2:?}");
+    shot(&mut h, "20-shapes");
+    // Delete and undo.
+    key(&mut h, Key::Delete, Modifiers::NONE);
+    assert!(h.state().doc.item(rect_id).is_none());
+    key(&mut h, Key::Z, Modifiers::COMMAND);
+    assert!(h.state().doc.item(rect_id).is_some());
+}

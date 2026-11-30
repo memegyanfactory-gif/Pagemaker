@@ -19,9 +19,10 @@ use pm_model::templates;
 use pm_model::units::Unit;
 use pm_text::font::{load_bundled, FontBook};
 
-use crate::canvas::{Canvas, Overlay, Tool};
+use crate::canvas::{Canvas, ItemView, Overlay, Tool};
 use crate::settings::{self, Settings};
 use crate::theme::{self, Palette};
+use pm_model::items::{Fit, ItemId, ItemKind, PageItem, Paint};
 
 const SAMPLE: &str = include_str!("../../../assets/samples/welcome.md");
 
@@ -107,6 +108,9 @@ pub struct App {
     pub(crate) source: Option<Source>,
 
     pub(crate) selected: Option<BlockId>,
+    pub(crate) selected_item: Option<ItemId>,
+    /// 9-point reference for X/Y fields: (0..=2, 0..=2).
+    pub(crate) ref_point: (u8, u8),
     pub(crate) editing: Option<TextEdit>,
     pub(crate) flagged: Vec<BlockId>,
     pub(crate) review_notes: Vec<String>,
@@ -210,6 +214,8 @@ impl App {
             dirty: false,
             source: None,
             selected: None,
+            selected_item: None,
+            ref_point: (0, 0),
             editing: None,
             flagged: Vec::new(),
             review_notes: Vec::new(),
@@ -282,6 +288,11 @@ impl App {
                 self.selected = None;
             }
         }
+        if let Some(it) = self.selected_item {
+            if self.doc.item(it).is_none() {
+                self.selected_item = None;
+            }
+        }
     }
 
     pub(crate) fn notify(&mut self, msg: impl Into<String>) {
@@ -342,11 +353,247 @@ impl App {
         }
     }
 
+    /// Page items with their rects on the current page size.
+    pub(crate) fn item_views(&self) -> Vec<ItemView> {
+        let (w, h) = (self.doc.setup.size.width.0, self.doc.setup.size.height.0);
+        self.doc
+            .items
+            .iter()
+            .map(|i| {
+                let [x, y, rw, rh] = i.rect_on(w, h);
+                ItemView {
+                    id: i.id,
+                    page: i.page,
+                    rect: pm_layout::Rect { x, y, w: rw, h: rh },
+                    locked: i.locked,
+                }
+            })
+            .collect()
+    }
+
+    /// Apply a moved/resized rect to an item (live while dragging, one undo step).
+    pub(crate) fn move_item(&mut self, id: ItemId, r: pm_layout::Rect, done: bool) {
+        let Some(mut it) = self.doc.item(id).cloned() else {
+            return;
+        };
+        let size = [self.doc.setup.size.width.0, self.doc.setup.size.height.0];
+        it.rect = [r.x, r.y, r.w, r.h];
+        it.placed_on = size;
+        self.apply_grouped(
+            "Move",
+            &format!("item-{}", id.0),
+            Command::SetItem(Box::new(it)),
+        );
+        if done {
+            self.history.close_group();
+        }
+    }
+
+    /// Create a frame or shape drawn with a tool (UI-04).
+    pub(crate) fn create_item(&mut self, tool: Tool, page: usize, r: pm_layout::Rect) {
+        let size = [self.doc.setup.size.width.0, self.doc.setup.size.height.0];
+        let rect = [r.x, r.y, r.w, r.h];
+        let no_paint = Paint {
+            fill: None,
+            stroke: None,
+            stroke_width: 0.0,
+        };
+        let mut cmds = Vec::new();
+        let mut new_story_block = None;
+        let kind = match tool {
+            Tool::Frame => {
+                if let Some(story) = self.canvas.loaded.take() {
+                    let order = self
+                        .doc
+                        .frames_of(story)
+                        .iter()
+                        .filter_map(|f| match f.kind {
+                            ItemKind::Text { order, .. } => Some(order),
+                            _ => None,
+                        })
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    ItemKind::Text {
+                        story,
+                        order,
+                        columns: 1,
+                        gutter: 12.0,
+                        inset: 0.0,
+                    }
+                } else {
+                    let sid = pm_model::doc::StoryId(self.doc.fresh());
+                    let bid = BlockId(self.doc.fresh());
+                    cmds.push(Command::AddStory(Box::new(pm_model::doc::Story {
+                        id: sid,
+                        blocks: vec![Block::new(
+                            bid,
+                            Role::Paragraph,
+                            vec![Run::plain("Type here")],
+                        )],
+                    })));
+                    new_story_block = Some(bid);
+                    ItemKind::Text {
+                        story: sid,
+                        order: 1,
+                        columns: 1,
+                        gutter: 12.0,
+                        inset: 0.0,
+                    }
+                }
+            }
+            Tool::Rect => ItemKind::Rect { radius: 0.0 },
+            Tool::Ellipse => ItemKind::Ellipse,
+            Tool::Line => ItemKind::Line { rising: false },
+            _ => return,
+        };
+        let paint = match tool {
+            Tool::Frame => no_paint,
+            Tool::Line => Paint {
+                fill: None,
+                stroke: Some([0x1a, 0x1a, 0x1a]),
+                stroke_width: 1.0,
+            },
+            _ => Paint {
+                fill: Some([0xe8, 0xee, 0xf6]),
+                stroke: Some([0x1a, 0x1a, 0x1a]),
+                stroke_width: 0.75,
+            },
+        };
+        let id = ItemId(self.doc.fresh());
+        cmds.push(Command::AddItem(Box::new(PageItem {
+            id,
+            page,
+            rect,
+            placed_on: size,
+            kind,
+            paint,
+            locked: false,
+            wrap: Default::default(),
+            standoff: 6.0,
+        })));
+        let label = match tool {
+            Tool::Frame => "Text frame",
+            Tool::Rect => "Rectangle",
+            Tool::Ellipse => "Ellipse",
+            _ => "Line",
+        };
+        self.apply(label, Command::Batch(cmds));
+        self.canvas.tool = Tool::Select;
+        self.select(None);
+        self.selected_item = Some(id);
+        if let Some(b) = new_story_block {
+            self.start_edit(b);
+            if let Some(e) = &mut self.editing {
+                e.buffer.clear();
+            }
+            self.update_edit();
+        }
+    }
+
+    /// Delete the selected item; a story whose last frame goes is removed too.
+    pub(crate) fn delete_selected_item(&mut self) {
+        let Some(id) = self.selected_item.take() else {
+            return;
+        };
+        let mut cmds = vec![Command::RemoveItem(id)];
+        if let Some(ItemKind::Text { story, .. }) = self.doc.item(id).map(|i| i.kind.clone()) {
+            if self.doc.frames_of(story).len() == 1 {
+                cmds.push(Command::RemoveStory(story));
+            }
+        }
+        self.apply("Delete", Command::Batch(cmds));
+    }
+
+    /// Nudge the selected item by points.
+    pub(crate) fn nudge_item(&mut self, dx: f64, dy: f64) {
+        let Some(id) = self.selected_item else { return };
+        let Some(v) = self.item_views().into_iter().find(|v| v.id == id) else {
+            return;
+        };
+        if v.locked {
+            return;
+        }
+        let mut r = v.rect;
+        r.x += dx;
+        r.y += dy;
+        self.move_item(id, r, false);
+    }
+
+    /// Place an image as a free frame on the current page (IMG-01).
+    pub(crate) fn place_image_item(&mut self, bytes: Vec<u8>, path: &Path) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".into());
+        let Ok(imp) = pm_import::import(
+            &bytes,
+            &name,
+            self.doc.setup.clone(),
+            self.doc.styles.clone(),
+        ) else {
+            self.notify("That file is not an image this app can read");
+            return;
+        };
+        let Some(asset) = imp.doc.assets.first() else {
+            return;
+        };
+        let aid = self.doc.add_asset(
+            asset.name.clone(),
+            asset.mime.clone(),
+            asset.bytes.to_vec(),
+            asset.width_px,
+            asset.height_px,
+        );
+        let page = self
+            .canvas
+            .current_page
+            .min(self.layout.pages.len().saturating_sub(1));
+        let (pw, ph) = (self.doc.setup.size.width.0, self.doc.setup.size.height.0);
+        let w = pw * 0.5;
+        let h = w * asset.height_px.max(1) as f64 / asset.width_px.max(1) as f64;
+        let rect = [
+            (pw - w) / 2.0,
+            (ph - h.min(ph * 0.6)) / 2.0,
+            w,
+            h.min(ph * 0.6),
+        ];
+        let id = ItemId(self.doc.fresh());
+        self.apply(
+            "Place image",
+            Command::AddItem(Box::new(PageItem {
+                id,
+                page,
+                rect,
+                placed_on: [pw, ph],
+                kind: ItemKind::Image {
+                    asset: aid,
+                    fit: Fit::Fit,
+                    offset: [0.0, 0.0],
+                    scale: 1.0,
+                },
+                paint: Paint {
+                    fill: None,
+                    stroke: None,
+                    stroke_width: 0.0,
+                },
+                locked: false,
+                wrap: Default::default(),
+                standoff: 6.0,
+            })),
+        );
+        self.select(None);
+        self.selected_item = Some(id);
+    }
+
     pub(crate) fn select(&mut self, b: Option<BlockId>) {
         if self.editing.as_ref().map(|e| e.block) != b {
             self.finish_edit();
         }
         self.selected = b;
+        if b.is_some() {
+            self.selected_item = None;
+        }
         self.history.close_group();
     }
 
@@ -545,6 +792,7 @@ impl App {
         self.source = source;
         self.dirty = false;
         self.selected = None;
+        self.selected_item = None;
         self.editing = None;
         self.flagged.clear();
         self.review_notes.clear();
@@ -1192,7 +1440,7 @@ impl App {
     }
 
     /// Place an image after the selection (IMG-01).
-    pub(crate) fn place_image_dialog(&mut self) {
+    pub(crate) fn place_image_dialog(&mut self, into_text: bool) {
         let Some(path) = rfd::FileDialog::new()
             .add_filter(
                 "Images",
@@ -1203,7 +1451,8 @@ impl App {
             return;
         };
         match std::fs::read(&path) {
-            Ok(bytes) => self.place_image(bytes, &path),
+            Ok(bytes) if into_text => self.place_image(bytes, &path),
+            Ok(bytes) => self.place_image_item(bytes, &path),
             Err(e) => self.notify(format!("Could not read image: {e}")),
         }
     }
@@ -1279,7 +1528,12 @@ impl App {
         {
             self.open_path(&path);
         } else if is_image && !self.show_start {
-            self.place_image(bytes, &path);
+            // Dropped next to a selected paragraph: into the text; else a free frame.
+            if self.selected.is_some() {
+                self.place_image(bytes, &path);
+            } else {
+                self.place_image_item(bytes, &path);
+            }
         } else {
             self.import_bytes(bytes, path);
         }
@@ -1317,6 +1571,13 @@ impl App {
                 escape: i.key_pressed(egui::Key::Escape),
                 up: free && i.key_pressed(egui::Key::ArrowUp),
                 down: free && i.key_pressed(egui::Key::ArrowDown),
+                left: free && i.key_pressed(egui::Key::ArrowLeft),
+                right: free && i.key_pressed(egui::Key::ArrowRight),
+                shift: i.modifiers.shift,
+                f: free && i.key_pressed(egui::Key::F),
+                r: free && i.key_pressed(egui::Key::R),
+                e: free && i.key_pressed(egui::Key::E),
+                l: free && i.key_pressed(egui::Key::L),
                 alt: i.modifiers.alt,
             }
         });
@@ -1369,6 +1630,11 @@ impl App {
             self.redo();
         }
         if k.escape {
+            self.canvas.loaded = None;
+            if self.canvas.tool.draws() {
+                self.canvas.tool = Tool::Select;
+            }
+            self.selected_item = None;
             if self.editing.is_some() {
                 self.finish_edit();
             } else {
@@ -1376,14 +1642,42 @@ impl App {
             }
         }
         if k.delete && self.editing.is_none() {
-            self.delete_selected();
+            if self.selected_item.is_some() {
+                self.delete_selected_item();
+            } else {
+                self.delete_selected();
+            }
+        }
+        if self.selected_item.is_some() && self.editing.is_none() {
+            let step = if k.shift { 10.0 } else { 1.0 };
+            let (dx, dy) = (
+                f64::from(k.right as i8 - k.left as i8) * step,
+                f64::from(k.down as i8 - k.up as i8) * step,
+            );
+            if dx != 0.0 || dy != 0.0 {
+                self.nudge_item(dx, dy);
+                self.history.close_group();
+                return;
+            }
+        }
+        if k.f {
+            self.canvas.tool = Tool::Frame;
+        }
+        if k.r {
+            self.canvas.tool = Tool::Rect;
+        }
+        if k.e {
+            self.canvas.tool = Tool::Ellipse;
+        }
+        if k.l {
+            self.canvas.tool = Tool::Line;
         }
         if k.enter {
             if let Some(id) = self.selected {
                 self.start_edit(id);
             }
         }
-        if (k.up || k.down) && self.editing.is_none() {
+        if (k.up || k.down) && self.editing.is_none() && self.selected_item.is_none() {
             if let Some((s, i)) = self.selected.and_then(|id| self.story_of(id)) {
                 let len = self
                     .doc
@@ -1490,6 +1784,13 @@ struct Keys {
     escape: bool,
     up: bool,
     down: bool,
+    left: bool,
+    right: bool,
+    shift: bool,
+    f: bool,
+    r: bool,
+    e: bool,
+    l: bool,
     alt: bool,
 }
 
@@ -1593,10 +1894,13 @@ impl eframe::App for App {
             }
             let facing = self.doc.setup.facing_pages;
             self.canvas.unit = self.unit;
+            let items = self.item_views();
             let overlay = Overlay {
                 selected: self.selected,
                 flagged: &self.flagged,
                 editing: self.editing.as_ref().map(|e| e.block),
+                items,
+                selected_item: self.selected_item,
             };
             let out = self.canvas.show(
                 ui,
@@ -1608,7 +1912,32 @@ impl eframe::App for App {
                 &overlay,
                 &pal,
             );
-            if let Some((p, x, y)) = out.double_clicked {
+            if let Some((id, r, done)) = out.item_rect {
+                self.move_item(id, r, done);
+            }
+            if let Some(id) = out.clicked_item {
+                self.select(None);
+                self.selected_item = Some(id);
+            }
+            if let Some((tool, page, r)) = out.drawn {
+                self.create_item(tool, page, r);
+            }
+            if let Some(id) = out.overset_clicked {
+                // Loaded cursor: the next frame drawn continues this story (UI-08).
+                if let Some(ItemKind::Text { story, .. }) =
+                    self.doc.item(id).map(|i| i.kind.clone())
+                {
+                    self.canvas.loaded = Some(story);
+                    self.canvas.tool = Tool::Frame;
+                    self.notify("Click or drag on a page to continue the story in a new frame");
+                }
+            }
+            let handled = out.item_rect.is_some()
+                || out.clicked_item.is_some()
+                || out.drawn.is_some()
+                || out.overset_clicked.is_some();
+            if handled {
+            } else if let Some((p, x, y)) = out.double_clicked {
                 if let Some(b) = self.layout.block_at(p, x, y) {
                     self.start_edit(b);
                 }
@@ -1623,6 +1952,7 @@ impl eframe::App for App {
                 }
             } else if out.clicked_empty {
                 self.select(None);
+                self.selected_item = None;
             }
             self.text_editor(ui);
         });

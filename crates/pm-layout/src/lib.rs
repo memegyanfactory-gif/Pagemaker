@@ -20,8 +20,9 @@ use std::sync::Arc;
 
 use pm_model::doc::{
     Align as DocAlign, AssetId, Block, BlockId, CharStyle, Document, Family as DocFamily, NoteId,
-    NoteKind, ParagraphStyle, Role, Run,
+    NoteKind, ParagraphStyle, Role, Run, StoryId,
 };
+use pm_model::items::{Fit, ItemId, ItemKind};
 use pm_model::page::PageSetup;
 use pm_model::units::Pt;
 use pm_text::font::{Family, FontBook, Shaped};
@@ -90,11 +91,34 @@ pub struct FillRect {
     pub color: [u8; 3],
 }
 
-/// An image placed on the page.
+/// An image placed on the page, drawn at `rect` and clipped to `clip`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImageBox {
     pub rect: Rect,
     pub asset: AssetId,
+    pub clip: Rect,
+}
+
+/// Geometry of a page-item shape.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShapeKind {
+    Rect {
+        radius: f64,
+    },
+    Ellipse,
+    /// Line between two corners of the rect (rising = bottom-left to top-right).
+    Line {
+        rising: bool,
+    },
+}
+
+/// A filled and/or stroked shape from a page item.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeBox {
+    pub kind: ShapeKind,
+    pub rect: Rect,
+    pub fill: Option<[u8; 3]>,
+    pub stroke: Option<([u8; 3], f64)>,
 }
 
 /// A clickable link area (EXP-03).
@@ -131,6 +155,10 @@ pub struct TextFrame {
     /// limit is hit).
     pub overset: bool,
     pub is_last: bool,
+    /// The story this frame shows (`None` = the main story on the master).
+    pub story: Option<StoryId>,
+    /// The page item behind a manual text frame.
+    pub item: Option<ItemId>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -144,6 +172,8 @@ pub struct PageLayout {
     pub runs: Vec<GlyphRun>,
     pub rects: Vec<FillRect>,
     pub images: Vec<ImageBox>,
+    /// Shapes from page items, drawn beneath text.
+    pub shapes: Vec<ShapeBox>,
     pub links: Vec<LinkArea>,
     pub blocks: Vec<BlockArea>,
     /// Master-page items: folio first, then the running head (STY-04).
@@ -158,6 +188,8 @@ pub struct LayoutResult {
     pub outline: Vec<OutlineEntry>,
     /// Paragraph lines left alone at the top or bottom of a column (should be 0).
     pub widows_orphans: usize,
+    /// Lines that did not fit in the frames of each extra story (LAY-12).
+    pub story_overset: Vec<(StoryId, usize)>,
 }
 
 impl LayoutResult {
@@ -754,6 +786,7 @@ fn plan_figure(ctx: &Ctx, cache: &mut LayoutCache, block: &Block, plan: &mut Pla
         Piece::Image(ImageBox {
             rect: Rect { x, y: 0.0, w, h },
             asset: fig.asset,
+            clip: Rect { x, y: 0.0, w, h },
         })
     } else {
         Piece::Fill(FillRect {
@@ -798,6 +831,7 @@ fn shift_piece(p: Piece, dx: f64, dy: f64) -> Piece {
         },
         Piece::Image(mut i) => {
             i.rect = i.rect.offset(dx, dy);
+            i.clip = i.clip.offset(dx, dy);
             Piece::Image(i)
         }
         Piece::Fill(mut f) => {
@@ -1015,6 +1049,13 @@ struct Placer<'a> {
     max_pages: usize,
     overset: bool,
     widows_orphans: usize,
+    /// Fixed thread of (page, frame index) for manual text frames; `None` =
+    /// autoflow through master frames, adding pages.
+    fixed: Option<Vec<(usize, usize)>>,
+    fixed_pos: usize,
+    story_overset: Vec<(StoryId, usize)>,
+    /// Text-wrap obstacles (LAY-20): page, area (standoff included), item.
+    obstacles: Vec<(usize, Rect, ItemId)>,
 }
 
 impl Placer<'_> {
@@ -1030,6 +1071,8 @@ impl Placer<'_> {
                 thread_index: 0,
                 overset: false,
                 is_last: false,
+                story: None,
+                item: None,
             })
             .collect();
         self.pages.push(PageLayout {
@@ -1047,6 +1090,7 @@ impl Placer<'_> {
             runs: Vec::new(),
             rects: Vec::new(),
             images: Vec::new(),
+            shapes: Vec::new(),
             links: Vec::new(),
             blocks: Vec::new(),
             folio: Vec::new(),
@@ -1055,6 +1099,24 @@ impl Placer<'_> {
 
     fn rect(&self) -> Rect {
         self.pages[self.cur.page].frames[self.cur.col].rect
+    }
+
+    /// Bottom of the lowest obstacle that a line spanning `y..y + h` (absolute)
+    /// in column `col` would collide with (jump-over wrap).
+    fn obstacle_below(&self, col: Rect, y: f64, h: f64) -> Option<f64> {
+        let own = self.pages[self.cur.page].frames[self.cur.col].item;
+        self.obstacles
+            .iter()
+            .filter(|(p, r, id)| {
+                *p == self.cur.page
+                    && Some(*id) != own
+                    && r.x < col.right()
+                    && r.right() > col.x
+                    && r.y < y + h
+                    && r.bottom() > y
+            })
+            .map(|(_, r, _)| r.bottom())
+            .reduce(f64::max)
     }
 
     fn note_height(&self, notes: &[NoteId], already: usize) -> f64 {
@@ -1118,6 +1180,20 @@ impl Placer<'_> {
     /// Move to the next frame in the thread. Returns false at the page limit.
     fn advance(&mut self) -> bool {
         self.flush_footnotes();
+        if let Some(f) = &self.fixed {
+            if self.fixed_pos + 1 >= f.len() {
+                self.overset = true;
+                return false;
+            }
+            self.fixed_pos += 1;
+            let (p, c) = f[self.fixed_pos];
+            self.cur.page = p;
+            self.cur.col = c;
+            self.cur.used = 0.0;
+            self.cur.fresh = true;
+            self.cur.thread += 1;
+            return true;
+        }
         self.cur.col += 1;
         self.cur.used = 0.0;
         self.cur.fresh = true;
@@ -1136,6 +1212,10 @@ impl Placer<'_> {
     }
 
     fn new_page_start(&mut self) -> bool {
+        if self.fixed.is_some() {
+            // In a manual thread a page break moves to the next frame.
+            return self.cur.fresh || self.advance();
+        }
         let page_empty =
             self.pages[self.cur.page].blocks.is_empty() && self.cur.col == 0 && self.cur.fresh;
         if page_empty {
@@ -1272,6 +1352,7 @@ impl Placer<'_> {
                     page.images.push(ImageBox {
                         rect: r,
                         asset: i.asset,
+                        clip: i.clip.offset(x, top),
                     });
                     area = Some(area.map_or(r, |a| a.union(r)));
                 }
@@ -1285,9 +1366,16 @@ impl Placer<'_> {
                 }
             }
         }
+        // Empty lines draw nothing but still need a hit area (editing an empty paragraph).
+        let col = page.frames[self.cur.col].rect;
+        let area = area.or(Some(Rect {
+            x: col.x,
+            y: top,
+            w: col.w,
+            h: u.h,
+        }));
         if let (Some(block), Some(mut r)) = (block, area) {
             // Hit areas span the full column width and the unit height.
-            let col = page.frames[self.cur.col].rect;
             r = r.union(Rect {
                 x: col.x,
                 y: top,
@@ -1328,11 +1416,16 @@ impl Placer<'_> {
             let mut fit = 0;
             let mut legal = 0;
             let mut ends: Vec<(f64, f64)> = Vec::new();
+            let mut jump: Option<f64> = None;
             for j in i..n {
                 let u = &plan.units[j];
                 let nn = self.new_notes(&u.notes);
                 let nh = self.note_height(&nn, queued);
                 if y + u.h - u.slack + foot + nh > rect.h + 0.01 {
+                    break;
+                }
+                if let Some(bottom) = self.obstacle_below(rect, rect.y + y, u.h - u.slack) {
+                    jump = Some(bottom);
                     break;
                 }
                 y += u.h;
@@ -1346,7 +1439,7 @@ impl Placer<'_> {
             }
             let mut take = legal;
             // Keep-with-next: the whole block plus the start of the next one.
-            if take == n - i && first && plan.keep_with_next && !self.cur.fresh {
+            if jump.is_none() && take == n - i && first && plan.keep_with_next && !self.cur.fresh {
                 if let Some(nx) = next {
                     let (end_y, end_foot) = ends.last().copied().unwrap_or((y, foot));
                     let need = plan.space_after + nx.space_before + nx.first_chunk_height();
@@ -1355,7 +1448,7 @@ impl Placer<'_> {
                     }
                 }
             }
-            if take == 0 && self.cur.fresh {
+            if take == 0 && self.cur.fresh && jump.is_none() {
                 // Nothing legal fits in an empty frame: break wherever it fits
                 // (or place one unit) to guarantee progress.
                 take = fit.max(1).min(n - i);
@@ -1394,6 +1487,13 @@ impl Placer<'_> {
                 self.cur.fresh = false;
                 i += take;
                 first = false;
+            }
+            if let Some(bottom) = jump {
+                // Continue below the obstacle in the same column, if room remains.
+                if i < n && bottom < rect.bottom() - 1.0 {
+                    self.cur.used = self.cur.used.max(bottom - rect.y);
+                    continue;
+                }
             }
             if i < n {
                 if !self.advance() {
@@ -1528,6 +1628,10 @@ pub fn layout(
         max_pages: opts.max_pages.max(1),
         overset: false,
         widows_orphans: 0,
+        fixed: None,
+        fixed_pos: 0,
+        story_overset: Vec::new(),
+        obstacles: obstacles(doc),
     };
     placer.new_page();
 
@@ -1576,7 +1680,237 @@ pub fn layout(
         }
     }
     placer.flush_footnotes();
+    place_items(&mut placer, doc, cache, opts);
     finish(placer, doc, book, fonts, opts, overset_lines)
+}
+
+/// Wrap obstacles from page items, at the current page size.
+fn obstacles(doc: &Document) -> Vec<(usize, Rect, ItemId)> {
+    let (w, h) = (doc.setup.size.width.0, doc.setup.size.height.0);
+    doc.items
+        .iter()
+        .filter(|i| i.wraps())
+        .map(|i| {
+            let [x, y, rw, rh] = i.rect_on(w, h);
+            let s = i.standoff.max(0.0);
+            (
+                i.page,
+                Rect {
+                    x: x - s,
+                    y: y - s,
+                    w: rw + 2.0 * s,
+                    h: rh + 2.0 * s,
+                },
+                i.id,
+            )
+        })
+        .collect()
+}
+
+/// Pages needed for page items, frames from items, item shapes and images, and
+/// extra stories flowed through their threaded text frames (LAY-03, LAY-32).
+fn place_items(placer: &mut Placer, doc: &Document, cache: &mut LayoutCache, opts: &FlowOptions) {
+    if doc.items.is_empty() {
+        return;
+    }
+    if let Some(m) = doc.items.iter().map(|i| i.page).max() {
+        while placer.pages.len() <= m && placer.pages.len() < opts.max_pages {
+            placer.new_page();
+        }
+    }
+    let n = placer.pages.len();
+    // Shapes, images and text-frame registration.
+    let mut threads: HashMap<StoryId, Vec<(u32, u64, usize, usize)>> = HashMap::new();
+    for item in &doc.items {
+        if item.page >= n {
+            continue;
+        }
+        let page = &mut placer.pages[item.page];
+        let [x, y, w, h] = item.rect_on(page.width, page.height);
+        let r = Rect {
+            x,
+            y,
+            w: w.max(0.0),
+            h: h.max(0.0),
+        };
+        let p = item.paint;
+        let stroke = p
+            .stroke
+            .filter(|_| p.stroke_width > 0.0)
+            .map(|c| (c, p.stroke_width));
+        let shape = |kind| ShapeBox {
+            kind,
+            rect: r,
+            fill: p.fill,
+            stroke,
+        };
+        match &item.kind {
+            ItemKind::Rect { radius } => {
+                page.shapes.push(shape(ShapeKind::Rect { radius: *radius }))
+            }
+            ItemKind::Ellipse => page.shapes.push(shape(ShapeKind::Ellipse)),
+            ItemKind::Line { rising } => page.shapes.push(ShapeBox {
+                fill: None,
+                ..shape(ShapeKind::Line { rising: *rising })
+            }),
+            ItemKind::Image {
+                asset,
+                fit,
+                offset,
+                scale,
+            } => {
+                if p.fill.is_some() {
+                    page.shapes.push(ShapeBox {
+                        stroke: None,
+                        ..shape(ShapeKind::Rect { radius: 0.0 })
+                    });
+                }
+                if let Some(a) = doc.asset(*asset) {
+                    let (iw, ih) = (a.width_px.max(1) as f64, a.height_px.max(1) as f64);
+                    let base = match fit {
+                        Fit::Fit => (r.w / iw).min(r.h / ih),
+                        Fit::Fill => (r.w / iw).max(r.h / ih),
+                        Fit::Center => 1.0,
+                    };
+                    let k = base * scale.max(0.01);
+                    let (dw, dh) = (iw * k, ih * k);
+                    page.images.push(ImageBox {
+                        rect: Rect {
+                            x: r.x + (r.w - dw) / 2.0 + offset[0],
+                            y: r.y + (r.h - dh) / 2.0 + offset[1],
+                            w: dw,
+                            h: dh,
+                        },
+                        asset: *asset,
+                        clip: r,
+                    });
+                }
+                if stroke.is_some() {
+                    page.shapes.push(ShapeBox {
+                        fill: None,
+                        ..shape(ShapeKind::Rect { radius: 0.0 })
+                    });
+                }
+            }
+            ItemKind::Text {
+                story,
+                order,
+                columns,
+                gutter,
+                inset,
+            } => {
+                if p.fill.is_some() || stroke.is_some() {
+                    page.shapes.push(shape(ShapeKind::Rect { radius: 0.0 }));
+                }
+                let inner = Rect {
+                    x: r.x + inset,
+                    y: r.y + inset,
+                    w: (r.w - 2.0 * inset).max(1.0),
+                    h: (r.h - 2.0 * inset).max(1.0),
+                };
+                let cols = (*columns).max(1) as f64;
+                let cw = ((inner.w - gutter * (cols - 1.0)) / cols).max(1.0);
+                for c in 0..(*columns).max(1) {
+                    page.frames.push(TextFrame {
+                        rect: Rect {
+                            x: inner.x + c as f64 * (cw + gutter),
+                            y: inner.y,
+                            w: cw,
+                            h: inner.h,
+                        },
+                        thread_index: 0,
+                        overset: false,
+                        is_last: false,
+                        story: Some(*story),
+                        item: Some(item.id),
+                    });
+                    let fi = page.frames.len() - 1;
+                    threads.entry(*story).or_default().push((
+                        *order,
+                        item.id.0 * 64 + c as u64,
+                        item.page,
+                        fi,
+                    ));
+                }
+            }
+        }
+    }
+    // Flow each extra story through its frames.
+    for story in doc.stories.iter().skip(1) {
+        let Some(mut frames) = threads.remove(&story.id) else {
+            continue;
+        };
+        frames.sort();
+        let list: Vec<(usize, usize)> = frames.iter().map(|f| (f.2, f.3)).collect();
+        let (first_page, first_col) = list[0];
+        let width = list
+            .iter()
+            .map(|(p, c)| placer.pages[*p].frames[*c].rect.w)
+            .fold(f64::INFINITY, f64::min);
+        let height = list
+            .iter()
+            .map(|(p, c)| placer.pages[*p].frames[*c].rect.h)
+            .fold(0.0, f64::max);
+        let ctx = Ctx {
+            doc,
+            book: placer.ctx.book,
+            fonts: placer.ctx.fonts,
+            note_tags: placer.ctx.note_tags.clone(),
+            tag_notes: placer.ctx.tag_notes.clone(),
+            width,
+            col_height: height,
+        };
+        let plans = plan_blocks(&ctx, cache, &story.blocks);
+        let mut sub = Placer {
+            ctx: &ctx,
+            setup: placer.setup,
+            pages: std::mem::take(&mut placer.pages),
+            cur: Cursor {
+                page: first_page,
+                col: first_col,
+                used: 0.0,
+                fresh: true,
+                thread: 0,
+                foot: Vec::new(),
+                foot_h: 0.0,
+            },
+            note_plans: placer.note_plans.clone(),
+            note_gap: placer.note_gap,
+            sep_h: placer.sep_h,
+            outline: Vec::new(),
+            last_filled: None,
+            max_pages: placer.max_pages,
+            overset: false,
+            widows_orphans: 0,
+            fixed: Some(list.clone()),
+            fixed_pos: 0,
+            story_overset: Vec::new(),
+            obstacles: placer.obstacles.clone(),
+        };
+        let mut over = 0;
+        for k in 0..plans.len() {
+            if !sub.place(&plans[k], plans.get(k + 1)) {
+                over = plans[k..]
+                    .iter()
+                    .map(|p| p.units.len())
+                    .sum::<usize>()
+                    .max(1);
+                break;
+            }
+        }
+        sub.flush_footnotes();
+        for (i, (p, c)) in list.iter().enumerate() {
+            let f = &mut sub.pages[*p].frames[*c];
+            f.thread_index = i;
+            f.is_last = i + 1 == list.len();
+            f.overset = over > 0 && i + 1 == list.len();
+        }
+        placer.pages = sub.pages;
+        placer.widows_orphans += sub.widows_orphans;
+        if over > 0 {
+            placer.story_overset.push((story.id, over));
+        }
+    }
 }
 
 fn finish(
@@ -1594,8 +1928,10 @@ fn finish(
             f.overset = true;
         }
     }
-    // Remove empty trailing pages created by a final column advance.
-    while placer.pages.len() > 1
+    // Remove empty trailing pages created by a final column advance (but keep
+    // pages that hold page items).
+    let min_pages = doc.items.iter().map(|i| i.page + 1).max().unwrap_or(1);
+    while placer.pages.len() > min_pages.max(1)
         && placer
             .pages
             .last()
@@ -1621,6 +1957,7 @@ fn finish(
         overset_lines,
         outline,
         widows_orphans: placer.widows_orphans,
+        story_overset: placer.story_overset,
     }
 }
 
@@ -2141,5 +2478,210 @@ mod tests {
         let id = d.stories[0].blocks[1].id;
         let (pg, area) = r.find_block(id).unwrap();
         assert_eq!(r.block_at(pg, area.x + 1.0, area.y + 1.0), Some(id));
+    }
+
+    fn frame(
+        d: &mut Document,
+        page: usize,
+        rect: [f64; 4],
+        story: pm_model::doc::StoryId,
+        order: u32,
+    ) {
+        use pm_model::items::{ItemId, ItemKind, PageItem, Paint};
+        let id = ItemId(d.fresh());
+        let size = [d.setup.size.width.0, d.setup.size.height.0];
+        d.items.push(PageItem {
+            id,
+            page,
+            rect,
+            placed_on: size,
+            kind: ItemKind::Text {
+                story,
+                order,
+                columns: 1,
+                gutter: 0.0,
+                inset: 0.0,
+            },
+            paint: Paint {
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+            },
+            locked: false,
+            wrap: Default::default(),
+            standoff: 6.0,
+        });
+    }
+
+    #[test]
+    fn extra_story_threads_through_its_frames_in_order() {
+        let mut d = Document::new(setup("A5"), StyleSheet::book(Pt(10.0)));
+        let main = d.add_story();
+        para(&mut d, main, "Main story.");
+        let side = d.add_story();
+        for i in 0..12 {
+            d.push_block(
+                side,
+                Role::Paragraph,
+                vec![Run::plain(format!("Sidebar {i}. {LONG}"))],
+            );
+        }
+        // Two frames on page 1 (second one listed first to check ordering), one on page 2.
+        frame(&mut d, 0, [40.0, 300.0, 150.0, 120.0], side, 2);
+        frame(&mut d, 0, [40.0, 60.0, 150.0, 200.0], side, 1);
+        frame(&mut d, 1, [40.0, 60.0, 150.0, 400.0], side, 3);
+        let (r, book, _) = run(&d);
+        assert!(r.pages.len() >= 2, "pages for items exist");
+        let pos = |t: &str| {
+            r.pages.iter().find_map(|p| {
+                p.runs
+                    .iter()
+                    .find(|g| g.shaped.text.starts_with(t))
+                    .map(|g| (p.index, g.y))
+            })
+        };
+        let s0 = pos("Side").unwrap();
+        assert_eq!(s0.0, 0);
+        assert!(
+            s0.1 < 260.0,
+            "first paragraph starts in the order-1 frame (top)"
+        );
+        // Text stays inside its frames.
+        for p in &r.pages {
+            for g in p.runs.iter().filter(|g| g.x < 200.0 && g.y > 50.0) {
+                let right = g.x + book.get(g.font).to_pt(g.shaped.advance, g.size);
+                assert!(right <= 190.5, "run {:?} overflows frame", g.shaped.text);
+            }
+        }
+        let thread: Vec<usize> = r
+            .pages
+            .iter()
+            .flat_map(|p| p.frames.iter())
+            .filter(|f| f.story == Some(side))
+            .map(|f| f.thread_index)
+            .collect();
+        assert_eq!(thread.len(), 3);
+        assert!(
+            r.story_overset.iter().any(|(s, n)| *s == side && *n > 0),
+            "12 long paragraphs overflow 3 small frames"
+        );
+    }
+
+    #[test]
+    fn shapes_images_and_pinned_items_scale_with_the_page() {
+        use pm_model::items::{Fit, ItemId, ItemKind, PageItem, Paint};
+        let mut d = Document::new(setup("A4"), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        para(&mut d, s, "Hello.");
+        let a = d.add_asset("p.png", "image/png", vec![], 200, 100);
+        let size = [d.setup.size.width.0, d.setup.size.height.0];
+        let id1 = ItemId(d.fresh());
+        let id2 = ItemId(d.fresh());
+        d.items.push(PageItem {
+            id: id1,
+            page: 0,
+            rect: [100.0, 100.0, 200.0, 200.0],
+            placed_on: size,
+            kind: ItemKind::Ellipse,
+            paint: Paint {
+                fill: Some([255, 0, 0]),
+                stroke: None,
+                stroke_width: 0.0,
+            },
+            locked: false,
+            wrap: Default::default(),
+            standoff: 6.0,
+        });
+        d.items.push(PageItem {
+            id: id2,
+            page: 0,
+            rect: [100.0, 400.0, 100.0, 100.0],
+            placed_on: size,
+            kind: ItemKind::Image {
+                asset: a,
+                fit: Fit::Fill,
+                offset: [0.0, 0.0],
+                scale: 1.0,
+            },
+            paint: Paint {
+                fill: None,
+                stroke: None,
+                stroke_width: 0.0,
+            },
+            locked: false,
+            wrap: Default::default(),
+            standoff: 6.0,
+        });
+        let (r, _, _) = run(&d);
+        assert_eq!(r.pages[0].shapes.len(), 1);
+        let im = r.pages[0].images[0];
+        assert!(
+            (im.rect.h - 100.0).abs() < 1e-6 && (im.rect.w - 200.0).abs() < 1e-6,
+            "fill covers the frame"
+        );
+        assert_eq!(
+            im.clip,
+            Rect {
+                x: 100.0,
+                y: 400.0,
+                w: 100.0,
+                h: 100.0
+            }
+        );
+        // A5 is ~0.707 of A4: the pinned ellipse scales with it.
+        d.setup = setup("A5");
+        let (r, _, _) = run(&d);
+        let e = r.pages[0].shapes[0].rect;
+        assert!(
+            (e.x - 100.0 * std::f64::consts::FRAC_1_SQRT_2).abs() < 0.5 && (e.w - 200.0 * std::f64::consts::FRAC_1_SQRT_2).abs() < 0.5,
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn very_long_words_do_not_crash_layout() {
+        let mut d = Document::new(setup("A6"), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        let w = "pneumonoultramicroscopicsilicovolcanoconiosis".repeat(3);
+        para(&mut d, s, &format!("A {w} word and {w}."));
+        let (r, _, _) = run(&d);
+        assert!(!r.pages[0].runs.is_empty());
+    }
+
+    #[test]
+    fn text_jumps_over_wrapped_items() {
+        use pm_model::items::{ItemId, ItemKind, PageItem, Paint, Wrap};
+        let mut d = Document::new(setup("A5"), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        for _ in 0..6 {
+            para(&mut d, s, LONG);
+        }
+        let size = [d.setup.size.width.0, d.setup.size.height.0];
+        let id = ItemId(d.fresh());
+        let band = [0.0, 150.0, size[0], 100.0];
+        d.items.push(PageItem {
+            id,
+            page: 0,
+            rect: band,
+            placed_on: size,
+            kind: ItemKind::Rect { radius: 0.0 },
+            paint: Paint::default(),
+            locked: false,
+            wrap: Wrap::Auto,
+            standoff: 6.0,
+        });
+        let (r, _, _) = run(&d);
+        for g in &r.pages[0].runs {
+            assert!(
+                g.y < 150.0 - 6.0 + 1.0 || g.y - g.size > 250.0 + 6.0 - 1.0,
+                "run {:?} at y {} inside the wrap band",
+                g.shaped.text,
+                g.y
+            );
+        }
+        assert!(
+            r.pages[0].runs.iter().any(|g| g.y > 256.0),
+            "text continues below"
+        );
     }
 }

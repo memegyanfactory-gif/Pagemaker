@@ -92,7 +92,10 @@ impl App {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                if self.right_tab != 2 && self.selected.is_some() {
+                if self.right_tab != 2 && self.selected_item.is_some() {
+                    self.item_section(ui);
+                    section_gap(ui, &pal);
+                } else if self.right_tab != 2 && self.selected.is_some() {
                     self.block_section(ui);
                     section_gap(ui, &pal);
                 }
@@ -367,6 +370,321 @@ impl App {
                 }
             });
         }
+    }
+
+    // ---- selected page item ---------------------------------------------------
+
+    /// Frame/shape/image properties (UI-05, IMG-03).
+    fn item_section(&mut self, ui: &mut Ui) {
+        use pm_model::items::{Fit, ItemKind};
+        let pal = *self.palette();
+        let Some(id) = self.selected_item else {
+            return;
+        };
+        let Some(item) = self.doc.item(id).cloned() else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            section_title(ui, item.label(), &pal);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Deselect  Esc")
+                    .clicked()
+                {
+                    self.selected_item = None;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        let (pw, ph) = (self.doc.setup.size.width.0, self.doc.setup.size.height.0);
+        let [x, y, w, h] = item.rect_on(pw, ph);
+        // 9-point reference proxy: which point X/Y refer to.
+        let (rx, ry) = self.ref_point;
+        let ax = x + w * rx as f64 / 2.0;
+        let ay = y + h * ry as f64 / 2.0;
+        let u = self.unit;
+        let mut vals = [
+            u.from_pt(Pt(ax)),
+            u.from_pt(Pt(ay)),
+            u.from_pt(Pt(w)),
+            u.from_pt(Pt(h)),
+        ];
+        let before = vals;
+        ui.horizontal(|ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+            ui.painter().rect_stroke(
+                r.shrink(6.0),
+                CornerRadius::ZERO,
+                Stroke::new(1.0, pal.border),
+                StrokeKind::Middle,
+            );
+            for gy in 0..3u8 {
+                for gx in 0..3u8 {
+                    let c = egui::pos2(
+                        r.min.x + 6.0 + gx as f32 * (r.width() - 12.0) / 2.0,
+                        r.min.y + 6.0 + gy as f32 * (r.height() - 12.0) / 2.0,
+                    );
+                    let hit = egui::Rect::from_center_size(c, vec2(10.0, 10.0));
+                    let resp =
+                        ui.interact(hit, ui.scope_id().with(("ref", gx, gy)), Sense::click());
+                    let on = (gx, gy) == self.ref_point;
+                    ui.painter().rect_filled(
+                        egui::Rect::from_center_size(c, vec2(5.0, 5.0)),
+                        CornerRadius::same(1),
+                        if on {
+                            pal.accent
+                        } else if resp.hovered() {
+                            pal.text
+                        } else {
+                            pal.faint
+                        },
+                    );
+                    if resp.clicked() {
+                        self.ref_point = (gx, gy);
+                    }
+                }
+            }
+            ui.vertical(|ui| {
+                let fw = (ui.available_width() - 8.0) / 2.0;
+                ui.horizontal(|ui| {
+                    field(ui, "X", &mut vals[0], u, fw);
+                    field(ui, "Y", &mut vals[1], u, fw);
+                });
+                ui.horizontal(|ui| {
+                    field(ui, "W", &mut vals[2], u, fw);
+                    field(ui, "H", &mut vals[3], u, fw);
+                });
+            });
+        });
+        if vals != before && !item.locked {
+            let nw = u.to_pt(vals[2]).0.max(1.0);
+            let nh = u.to_pt(vals[3]).0.max(1.0);
+            let nx = u.to_pt(vals[0]).0 - nw * rx as f64 / 2.0;
+            let ny = u.to_pt(vals[1]).0 - nh * ry as f64 / 2.0;
+            self.move_item(
+                id,
+                pm_layout::Rect {
+                    x: nx,
+                    y: ny,
+                    w: nw,
+                    h: nh,
+                },
+                false,
+            );
+            return;
+        }
+        ui.add_space(6.0);
+
+        let mut it = item.clone();
+        let mut changed = false;
+        match &mut it.kind {
+            ItemKind::Text {
+                columns,
+                gutter,
+                inset,
+                story,
+                ..
+            } => {
+                let fw = (ui.available_width() - 8.0) / 2.0;
+                let mut cols = *columns as f64;
+                let mut g = u.from_pt(Pt(*gutter));
+                let mut ins = u.from_pt(Pt(*inset));
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .add_sized(
+                            vec2(fw, 26.0),
+                            DragValue::new(&mut cols)
+                                .range(1.0..=6.0)
+                                .speed(0.05)
+                                .prefix("Columns  ")
+                                .fixed_decimals(0),
+                        )
+                        .changed();
+                    changed |= field(ui, "Gap", &mut g, u, fw).changed();
+                });
+                ui.horizontal(|ui| {
+                    changed |= field(ui, "Inset", &mut ins, u, fw).changed();
+                });
+                *columns = cols.round().clamp(1.0, 6.0) as u32;
+                *gutter = u.to_pt(g).0.max(0.0);
+                *inset = u.to_pt(ins).0.max(0.0);
+                let story = *story;
+                let over = self
+                    .layout
+                    .story_overset
+                    .iter()
+                    .find(|(s, _)| *s == story)
+                    .map(|(_, n)| *n);
+                if let Some(n) = over {
+                    ui.label(RichText::new(format!("{n} lines don't fit — click the red marker, then draw a frame to continue")).small().color(pal.danger));
+                }
+                if let Some(b) = self
+                    .doc
+                    .stories
+                    .iter()
+                    .find(|s| s.id == story)
+                    .and_then(|s| s.blocks.first())
+                    .map(|b| b.id)
+                {
+                    if small_button(ui, "Edit text", &pal)
+                        .on_hover_text("Or double-click the frame")
+                        .clicked()
+                    {
+                        self.start_edit(b);
+                    }
+                }
+            }
+            ItemKind::Image {
+                fit,
+                scale,
+                offset,
+                asset,
+            } => {
+                ui.horizontal(|ui| {
+                    for (f, l) in [
+                        (Fit::Fit, "Fit"),
+                        (Fit::Fill, "Fill"),
+                        (Fit::Center, "Actual size"),
+                    ] {
+                        if chip(ui, l, *fit == f, &pal).clicked() {
+                            *fit = f;
+                            *scale = 1.0;
+                            *offset = [0.0, 0.0];
+                            changed = true;
+                        }
+                    }
+                });
+                let mut sc = *scale * 100.0;
+                if ui
+                    .add(
+                        DragValue::new(&mut sc)
+                            .range(10.0..=800.0)
+                            .speed(0.5)
+                            .prefix("Zoom  ")
+                            .suffix(" %"),
+                    )
+                    .changed()
+                {
+                    *scale = sc / 100.0;
+                    changed = true;
+                }
+                let fw = (ui.available_width() - 8.0) / 2.0;
+                let mut ox = u.from_pt(Pt(offset[0]));
+                let mut oy = u.from_pt(Pt(offset[1]));
+                ui.horizontal(|ui| {
+                    changed |= field(ui, "Crop X", &mut ox, u, fw).changed();
+                    changed |= field(ui, "Crop Y", &mut oy, u, fw).changed();
+                });
+                *offset = [u.to_pt(ox).0, u.to_pt(oy).0];
+                if let Some(a) = self.doc.asset(*asset) {
+                    let ppi = a.width_px as f64 / (w * *scale / 72.0).max(0.01);
+                    ui.label(
+                        RichText::new(format!(
+                            "{} × {} px · about {:.0} ppi",
+                            a.width_px, a.height_px, ppi
+                        ))
+                        .small()
+                        .color(if ppi < 200.0 {
+                            pal.warn
+                        } else {
+                            pal.muted
+                        }),
+                    );
+                }
+            }
+            ItemKind::Rect { radius } => {
+                let mut rr = u.from_pt(Pt(*radius));
+                let fw = (ui.available_width() - 8.0) / 2.0;
+                if field(ui, "Corner", &mut rr, u, fw).changed() {
+                    *radius = u.to_pt(rr).0.max(0.0);
+                    changed = true;
+                }
+            }
+            ItemKind::Line { rising } => {
+                if ui
+                    .checkbox(rising, "Rising (bottom-left to top-right)")
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+            ItemKind::Ellipse => {}
+        }
+        // Fill and stroke.
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let mut has_fill = it.paint.fill.is_some();
+            if ui.checkbox(&mut has_fill, "Fill").changed() {
+                it.paint.fill = has_fill.then_some([0xe8, 0xee, 0xf6]);
+                changed = true;
+            }
+            if let Some(c) = &mut it.paint.fill {
+                let mut col = egui::Color32::from_rgb(c[0], c[1], c[2]);
+                if ui.color_edit_button_srgba(&mut col).changed() {
+                    *c = [col.r(), col.g(), col.b()];
+                    changed = true;
+                }
+            }
+            let mut has_stroke = it.paint.stroke.is_some();
+            if ui.checkbox(&mut has_stroke, "Stroke").changed() {
+                it.paint.stroke = has_stroke.then_some([0x1a, 0x1a, 0x1a]);
+                if has_stroke && it.paint.stroke_width <= 0.0 {
+                    it.paint.stroke_width = 1.0;
+                }
+                changed = true;
+            }
+            if let Some(c) = &mut it.paint.stroke {
+                let mut col = egui::Color32::from_rgb(c[0], c[1], c[2]);
+                if ui.color_edit_button_srgba(&mut col).changed() {
+                    *c = [col.r(), col.g(), col.b()];
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        DragValue::new(&mut it.paint.stroke_width)
+                            .range(0.1..=40.0)
+                            .speed(0.05)
+                            .suffix(" pt"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+        });
+        if changed {
+            self.apply_grouped(
+                "Edit item",
+                &format!("item-props-{}", id.0),
+                Command::SetItem(Box::new(it)),
+            );
+        }
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            let mut locked = item.locked;
+            if ui.checkbox(&mut locked, "Lock").changed() {
+                let mut it = item.clone();
+                it.locked = locked;
+                self.apply(
+                    if locked { "Lock" } else { "Unlock" },
+                    Command::SetItem(Box::new(it)),
+                );
+            }
+            let n = self.doc.items.len();
+            if small_button(ui, "Bring to front", &pal).clicked() {
+                self.apply("Bring to front", Command::ReorderItem { item: id, to: n });
+            }
+            if small_button(ui, "Send to back", &pal).clicked() {
+                self.apply("Send to back", Command::ReorderItem { item: id, to: 0 });
+            }
+            if small_button(ui, "Delete", &pal)
+                .on_hover_text("Delete key")
+                .clicked()
+            {
+                self.delete_selected_item();
+            }
+        });
     }
 
     // ---- design ------------------------------------------------------------

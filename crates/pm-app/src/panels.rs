@@ -70,7 +70,10 @@ impl App {
                 }
                 ui.separator();
                 if item(ui, "Place image…", "") {
-                    self.place_image_dialog();
+                    self.place_image_dialog(false);
+                }
+                if item(ui, "Insert image into text…", "") {
+                    self.place_image_dialog(true);
                 }
                 if item(ui, "Export PDF…", "Ctrl E") {
                     self.open_export_dialog();
@@ -114,7 +117,7 @@ impl App {
             ui.label(RichText::new(format!("—  {state}")).color(pal.muted));
 
             // Tools, centred.
-            let tools_w = 5.0 * 32.0 + 4.0 * 2.0 + 14.0;
+            let tools_w = 9.0 * 32.0 + 8.0 * 2.0 + 14.0;
             let center = ui.max_rect().center().x;
             let gap = (center - tools_w / 2.0 - ui.cursor().min.x).max(8.0);
             ui.add_space(gap);
@@ -126,6 +129,10 @@ impl App {
                     Icon::Text,
                     "Text  T  (click a paragraph to edit)",
                 ),
+                (Tool::Frame, Icon::Frame, "Text frame  F  (drag on a page)"),
+                (Tool::Rect, Icon::Square, "Rectangle  R"),
+                (Tool::Ellipse, Icon::Circle, "Ellipse  E"),
+                (Tool::Line, Icon::Slash, "Line  L"),
                 (Tool::Hand, Icon::Hand, "Hand  H  (or hold Space)"),
             ] {
                 if icon_button(ui, icon, self.canvas.tool == tool, &pal)

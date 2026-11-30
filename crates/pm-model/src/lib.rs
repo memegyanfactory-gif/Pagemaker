@@ -4,6 +4,7 @@
 pub mod doc;
 pub mod edit;
 pub mod import;
+pub mod items;
 pub mod page;
 pub mod templates;
 pub mod units;

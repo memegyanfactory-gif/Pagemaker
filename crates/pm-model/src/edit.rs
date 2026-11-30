@@ -6,7 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::doc::{Block, BlockId, Document, Meta, Role, Run, StoryId, StyleSheet};
+use crate::doc::{Block, BlockId, Document, Meta, Role, Run, Story, StoryId, StyleSheet};
+use crate::items::{ItemId, PageItem};
 use crate::page::PageSetup;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,6 +46,19 @@ pub enum Command {
     SetSetup(Box<PageSetup>),
     SetStyles(Box<StyleSheet>),
     SetMeta(Box<Meta>),
+    /// Add a page item (a zero id gets a fresh one).
+    AddItem(Box<PageItem>),
+    RemoveItem(ItemId),
+    /// Replace an item wholesale (same id): move, resize, restyle.
+    SetItem(Box<PageItem>),
+    /// Move an item to index `to` in the stacking order (0 = back).
+    ReorderItem {
+        item: ItemId,
+        to: usize,
+    },
+    /// Add a story (for a new text frame).
+    AddStory(Box<Story>),
+    RemoveStory(StoryId),
     /// Several commands applied as one undo step.
     Batch(Vec<Command>),
 }
@@ -145,6 +159,67 @@ impl Command {
             }
             Command::SetMeta(meta) => {
                 Command::SetMeta(Box::new(std::mem::replace(&mut doc.meta, *meta)))
+            }
+            Command::AddItem(mut item) => {
+                if item.id.0 == 0 {
+                    item.id = ItemId(doc.fresh());
+                } else if doc.items.iter().any(|i| i.id == item.id) {
+                    return Err(EditError(format!("item {} already exists", item.id.0)));
+                }
+                let id = item.id;
+                doc.items.push(*item);
+                Command::RemoveItem(id)
+            }
+            Command::RemoveItem(id) => {
+                let i = doc
+                    .items
+                    .iter()
+                    .position(|x| x.id == id)
+                    .ok_or_else(|| EditError(format!("no item with id {}", id.0)))?;
+                Command::AddItem(Box::new(doc.items.remove(i)))
+            }
+            Command::SetItem(item) => {
+                let slot = doc
+                    .items
+                    .iter_mut()
+                    .find(|x| x.id == item.id)
+                    .ok_or_else(|| EditError(format!("no item with id {}", item.id.0)))?;
+                Command::SetItem(Box::new(std::mem::replace(slot, *item)))
+            }
+            Command::ReorderItem { item, to } => {
+                let i = doc
+                    .items
+                    .iter()
+                    .position(|x| x.id == item)
+                    .ok_or_else(|| EditError(format!("no item with id {}", item.0)))?;
+                let it = doc.items.remove(i);
+                let to = to.min(doc.items.len());
+                doc.items.insert(to, it);
+                Command::ReorderItem { item, to: i }
+            }
+            Command::AddStory(mut story) => {
+                if story.id.0 == 0 {
+                    story.id = StoryId(doc.fresh());
+                }
+                for b in &mut story.blocks {
+                    if b.id.0 == 0 {
+                        b.id = BlockId(doc.fresh());
+                    }
+                }
+                let id = story.id;
+                doc.stories.push(*story);
+                Command::RemoveStory(id)
+            }
+            Command::RemoveStory(id) => {
+                let i = doc
+                    .stories
+                    .iter()
+                    .position(|s| s.id == id)
+                    .ok_or_else(|| EditError(format!("no story with id {}", id.0)))?;
+                if i == 0 {
+                    return Err(EditError("the main story cannot be removed".into()));
+                }
+                Command::AddStory(Box::new(doc.stories.remove(i)))
             }
             Command::Batch(cmds) => {
                 let mut inverses = Vec::with_capacity(cmds.len());

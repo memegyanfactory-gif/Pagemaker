@@ -189,6 +189,10 @@ pub enum Icon {
     Undo,
     Redo,
     Sparkle,
+    Frame,
+    Square,
+    Circle,
+    Slash,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, on: bool, pal: &Palette) -> egui::Response {
@@ -256,6 +260,22 @@ pub fn draw_icon(p: &egui::Painter, icon: Icon, m: egui::Pos2, c: Color32) {
             let tip = pos2(m.x - dir * 5.0, m.y + 1.0);
             p.line_segment([tip, pos2(tip.x - dir * 2.5, tip.y - 2.5)], s);
             p.line_segment([tip, pos2(tip.x + dir * 2.5, tip.y - 2.5)], s);
+        }
+        Icon::Frame => {
+            let r = egui::Rect::from_center_size(m, vec2(14.0, 12.0));
+            p.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Middle);
+            p.line_segment([pos2(m.x - 3.5, m.y - 2.5), pos2(m.x + 3.5, m.y - 2.5)], s);
+            p.line_segment([pos2(m.x, m.y - 2.5), pos2(m.x, m.y + 3.5)], s);
+        }
+        Icon::Square => {
+            let r = egui::Rect::from_center_size(m, vec2(12.0, 12.0));
+            p.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Middle);
+        }
+        Icon::Circle => {
+            p.circle_stroke(m, 6.5, s);
+        }
+        Icon::Slash => {
+            p.line_segment([pos2(m.x - 6.0, m.y + 6.0), pos2(m.x + 6.0, m.y - 6.0)], s);
         }
         Icon::Sparkle => {
             let star = |cx: f32, cy: f32, r: f32| {

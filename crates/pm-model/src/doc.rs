@@ -586,6 +586,9 @@ pub struct Document {
     pub assets: Vec<Asset>,
     #[serde(default)]
     pub furniture: Furniture,
+    /// Manually placed frames, images and shapes (presentation layer).
+    #[serde(default)]
+    pub items: Vec<crate::items::PageItem>,
     next_id: u64,
 }
 
@@ -599,6 +602,7 @@ impl Document {
             notes: Vec::new(),
             assets: Vec::new(),
             furniture: Furniture::default(),
+            items: Vec::new(),
             next_id: 1,
         }
     }
@@ -673,6 +677,26 @@ impl Document {
         self.assets.iter().find(|a| a.id == id)
     }
 
+    pub fn item(&self, id: crate::items::ItemId) -> Option<&crate::items::PageItem> {
+        self.items.iter().find(|i| i.id == id)
+    }
+
+    /// Text frames of a story in thread order.
+    pub fn frames_of(&self, story: StoryId) -> Vec<&crate::items::PageItem> {
+        let mut v: Vec<_> = self
+            .items
+            .iter()
+            .filter(
+                |i| matches!(i.kind, crate::items::ItemKind::Text { story: s, .. } if s == story),
+            )
+            .collect();
+        v.sort_by_key(|i| match i.kind {
+            crate::items::ItemKind::Text { order, .. } => (order, i.id.0),
+            _ => (0, i.id.0),
+        });
+        v
+    }
+
     pub fn block(&self, id: BlockId) -> Option<&Block> {
         self.stories
             .iter()
@@ -706,6 +730,9 @@ impl Document {
         }
         for a in &self.assets {
             seen(a.id.0);
+        }
+        for i in &self.items {
+            seen(i.id.0);
         }
         self.next_id = max + 1;
         let mut next = self.next_id;

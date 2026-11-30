@@ -32,6 +32,49 @@ pub enum Tool {
     Select,
     Text,
     Hand,
+    /// Draw a text frame (PageMaker: drag with the Text tool).
+    Frame,
+    Rect,
+    Ellipse,
+    Line,
+}
+
+impl Tool {
+    pub fn draws(self) -> bool {
+        matches!(self, Tool::Frame | Tool::Rect | Tool::Ellipse | Tool::Line)
+    }
+}
+
+/// A page item as the canvas needs it: id, page, rect in page points, locked.
+#[derive(Debug, Clone, Copy)]
+pub struct ItemView {
+    pub id: pm_model::items::ItemId,
+    pub page: usize,
+    pub rect: pm_layout::Rect,
+    pub locked: bool,
+}
+
+/// What an item drag is doing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum DragMode {
+    Move,
+    /// Resize from one of 8 handles: (-1|0|1, -1|0|1) for x and y.
+    Resize(i8, i8),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ItemDrag {
+    id: pm_model::items::ItemId,
+    page: usize,
+    mode: DragMode,
+    start: pm_layout::Rect,
+    origin: Pos2,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DrawDrag {
+    page: usize,
+    from: (f64, f64),
 }
 
 /// What the app wants highlighted on the canvas.
@@ -42,6 +85,8 @@ pub struct Overlay<'a> {
     pub flagged: &'a [BlockId],
     /// Block being edited in place (drawn with a stronger outline).
     pub editing: Option<BlockId>,
+    pub items: Vec<ItemView>,
+    pub selected_item: Option<pm_model::items::ItemId>,
 }
 
 /// Pointer events on pages, in page coordinates (points).
@@ -51,6 +96,15 @@ pub struct CanvasOut {
     pub double_clicked: Option<(usize, f64, f64)>,
     /// A click on the pasteboard (outside every page).
     pub clicked_empty: bool,
+    /// An item was clicked (selected) with the Select tool.
+    pub clicked_item: Option<pm_model::items::ItemId>,
+    /// An item is being moved/resized: new rect in page points; `true` when the
+    /// drag ended this frame.
+    pub item_rect: Option<(pm_model::items::ItemId, pm_layout::Rect, bool)>,
+    /// A shape or frame was drawn with a drawing tool: (tool, page, rect).
+    pub drawn: Option<(Tool, usize, pm_layout::Rect)>,
+    /// The red overset marker of a text frame was clicked (UI-08).
+    pub overset_clicked: Option<pm_model::items::ItemId>,
 }
 
 struct PageTexture {
@@ -78,6 +132,10 @@ pub struct Canvas {
     /// Ruler guides in page coordinates, shared by every page.
     pub guides: Vec<Guide>,
     dragging_guide: Option<usize>,
+    item_drag: Option<ItemDrag>,
+    draw_drag: Option<DrawDrag>,
+    /// A story waiting to be placed into the next drawn frame (loaded cursor).
+    pub loaded: Option<pm_model::doc::StoryId>,
     pub current_page: usize,
     textures: HashMap<usize, PageTexture>,
     glyphs: GlyphCache,
@@ -105,6 +163,9 @@ impl Default for Canvas {
             unit: pm_model::units::Unit::Mm,
             guides: Vec::new(),
             dragging_guide: None,
+            item_drag: None,
+            draw_drag: None,
+            loaded: None,
             current_page: 0,
             textures: HashMap::new(),
             glyphs: GlyphCache::default(),
@@ -465,8 +526,18 @@ impl Canvas {
             self.rulers(ui, rect, origin, layout, pal);
         }
 
+        if !self.preview {
+            self.items_overlay(ui, &painter, &resp, origin, layout, overlay, pal, &mut out);
+        }
+
         // Clicks select blocks (Select and Text tools); panning gestures do not.
-        if !panning && self.tool != Tool::Hand {
+        let item_handled = out.clicked_item.is_some()
+            || out.item_rect.is_some()
+            || out.drawn.is_some()
+            || out.overset_clicked.is_some()
+            || self.item_drag.is_some()
+            || self.draw_drag.is_some();
+        if !panning && self.tool != Tool::Hand && !self.tool.draws() && !item_handled {
             if let Some(p) = resp.interact_pointer_pos() {
                 if resp.double_clicked() {
                     out.double_clicked = self.hit(layout, origin, p);
@@ -487,6 +558,328 @@ impl Canvas {
             );
         }
         out
+    }
+}
+
+const HANDLE: f32 = 7.0;
+
+impl Canvas {
+    fn page_tl(&self, origin: Pos2, page: usize) -> Option<Pos2> {
+        self.placements
+            .get(page)
+            .map(|p| self.to_screen(origin, *p))
+    }
+
+    fn item_screen(&self, origin: Pos2, page: usize, r: pm_layout::Rect) -> Option<Rect> {
+        let tl = self.page_tl(origin, page)?;
+        Some(Rect::from_min_size(
+            tl + vec2(r.x as f32, r.y as f32) * self.zoom,
+            vec2(r.w as f32, r.h as f32) * self.zoom,
+        ))
+    }
+
+    /// Page items: selection handles, thread markers, move/resize drags and
+    /// drawing new frames and shapes (UI-04, UI-05, UI-07, UI-08).
+    #[allow(clippy::too_many_arguments)]
+    fn items_overlay(
+        &mut self,
+        ui: &egui::Ui,
+        painter: &egui::Painter,
+        resp: &egui::Response,
+        origin: Pos2,
+        layout: &LayoutResult,
+        overlay: &Overlay,
+        pal: &Palette,
+        out: &mut CanvasOut,
+    ) {
+        let pointer = ui.input(|i| i.pointer.interact_pos());
+        let (pressed, down, released) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.pointer.primary_released(),
+            )
+        });
+        let over_canvas = resp.hovered() || resp.dragged() || resp.drag_stopped();
+
+        // Thread markers on manual text frames (UI-07).
+        let mut overset_marks: Vec<(Rect, pm_model::items::ItemId)> = Vec::new();
+        for (pi, page) in layout.pages.iter().enumerate() {
+            for f in page.frames.iter().filter(|f| f.item.is_some()) {
+                let Some(r) = self.item_screen(origin, pi, f.rect) else {
+                    continue;
+                };
+                if self.show_guides {
+                    painter.rect_stroke(
+                        r,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.0, pal.column_guide.gamma_multiply(0.6)),
+                        StrokeKind::Middle,
+                    );
+                }
+                let mark = |c: Pos2, kind: u8| {
+                    let b = Rect::from_center_size(c, vec2(10.0, 8.0));
+                    let fill = match kind {
+                        2 => pal.danger,
+                        _ => Color32::WHITE,
+                    };
+                    painter.rect_filled(b, CornerRadius::same(2), fill);
+                    painter.rect_stroke(
+                        b,
+                        CornerRadius::same(2),
+                        Stroke::new(
+                            1.0,
+                            if kind == 2 {
+                                pal.danger
+                            } else {
+                                pal.column_guide
+                            },
+                        ),
+                        StrokeKind::Inside,
+                    );
+                    if kind >= 1 {
+                        let col = if kind == 2 {
+                            Color32::WHITE
+                        } else {
+                            pal.column_guide
+                        };
+                        painter.line_segment(
+                            [b.center() - vec2(3.0, 0.0), b.center() + vec2(3.0, 0.0)],
+                            Stroke::new(1.2, col),
+                        );
+                        painter.line_segment(
+                            [b.center() - vec2(0.0, 2.5), b.center() + vec2(0.0, 2.5)],
+                            Stroke::new(1.2, col),
+                        );
+                    }
+                    b
+                };
+                // Top: "+" when text continues from an earlier frame.
+                mark(r.center_top(), u8::from(f.thread_index > 0));
+                // Bottom: "+" continues, red "+" overset, empty = end of story.
+                let kind = if f.overset { 2 } else { u8::from(!f.is_last) };
+                let b = mark(r.center_bottom(), kind);
+                if f.overset {
+                    if let Some(id) = f.item {
+                        overset_marks.push((b.expand(3.0), id));
+                    }
+                }
+            }
+        }
+
+        // Selection frame and handles.
+        let sel = overlay
+            .selected_item
+            .and_then(|id| overlay.items.iter().find(|i| i.id == id))
+            .copied();
+        let mut handle_rects: Vec<(Rect, i8, i8)> = Vec::new();
+        if let Some(it) = sel {
+            let shown = match self.item_drag {
+                Some(d) if d.id == it.id => None,
+                _ => Some(it.rect),
+            };
+            if let Some(r) = shown.and_then(|r| self.item_screen(origin, it.page, r)) {
+                painter.rect_stroke(
+                    r,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.5, pal.accent),
+                    StrokeKind::Outside,
+                );
+                if !it.locked {
+                    for (hx, hy) in [
+                        (-1, -1),
+                        (0, -1),
+                        (1, -1),
+                        (1, 0),
+                        (1, 1),
+                        (0, 1),
+                        (-1, 1),
+                        (-1, 0),
+                    ] {
+                        let c = pos2(
+                            r.center().x + hx as f32 * r.width() / 2.0,
+                            r.center().y + hy as f32 * r.height() / 2.0,
+                        );
+                        let h = Rect::from_center_size(c, vec2(HANDLE, HANDLE));
+                        painter.rect_filled(h, CornerRadius::same(1), Color32::WHITE);
+                        painter.rect_stroke(
+                            h,
+                            CornerRadius::same(1),
+                            Stroke::new(1.0, pal.accent),
+                            StrokeKind::Inside,
+                        );
+                        handle_rects.push((h.expand(3.0), hx, hy));
+                    }
+                }
+            }
+        }
+
+        // Start of a press.
+        if pressed && over_canvas && self.dragging_guide.is_none() {
+            if let Some(p) = pointer {
+                if let Some((_, id)) = overset_marks.iter().find(|(b, _)| b.contains(p)) {
+                    out.overset_clicked = Some(*id);
+                    return;
+                }
+                if self.tool.draws() {
+                    if let Some((page, x, y)) = self.hit_pages(layout, origin, p) {
+                        self.draw_drag = Some(DrawDrag { page, from: (x, y) });
+                    }
+                } else if self.tool == Tool::Select {
+                    if let (Some(it), Some((_, hx, hy))) =
+                        (sel, handle_rects.iter().find(|(h, _, _)| h.contains(p)))
+                    {
+                        self.item_drag = Some(ItemDrag {
+                            id: it.id,
+                            page: it.page,
+                            mode: DragMode::Resize(*hx, *hy),
+                            start: it.rect,
+                            origin: p,
+                        });
+                    } else if let Some(it) = overlay.items.iter().rev().find(|it| {
+                        self.item_screen(origin, it.page, it.rect)
+                            .is_some_and(|r| r.expand(2.0).contains(p))
+                    }) {
+                        out.clicked_item = Some(it.id);
+                        if !it.locked {
+                            self.item_drag = Some(ItemDrag {
+                                id: it.id,
+                                page: it.page,
+                                mode: DragMode::Move,
+                                start: it.rect,
+                                origin: p,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ongoing item drag.
+        if let Some(d) = self.item_drag {
+            if let Some(p) = pointer {
+                let dx = ((p.x - d.origin.x) / self.zoom) as f64;
+                let dy = ((p.y - d.origin.y) / self.zoom) as f64;
+                let mut r = d.start;
+                match d.mode {
+                    DragMode::Move => {
+                        r.x += dx;
+                        r.y += dy;
+                    }
+                    DragMode::Resize(hx, hy) => {
+                        if hx < 0 {
+                            r.x += dx;
+                            r.w -= dx;
+                        } else if hx > 0 {
+                            r.w += dx;
+                        }
+                        if hy < 0 {
+                            r.y += dy;
+                            r.h -= dy;
+                        } else if hy > 0 {
+                            r.h += dy;
+                        }
+                        if r.w < 4.0 {
+                            r.w = 4.0;
+                        }
+                        if r.h < 4.0 {
+                            r.h = 4.0;
+                        }
+                    }
+                }
+                // Snap edges to ruler guides within 4 screen px.
+                let tol = (4.0 / self.zoom) as f64;
+                for g in &self.guides {
+                    if g.vertical {
+                        if (r.x - g.pos).abs() < tol && d.mode == DragMode::Move {
+                            r.x = g.pos;
+                        } else if (r.right() - g.pos).abs() < tol && d.mode == DragMode::Move {
+                            r.x = g.pos - r.w;
+                        }
+                    } else if (r.y - g.pos).abs() < tol && d.mode == DragMode::Move {
+                        r.y = g.pos;
+                    } else if (r.bottom() - g.pos).abs() < tol && d.mode == DragMode::Move {
+                        r.y = g.pos - r.h;
+                    }
+                }
+                if let Some(sr) = self.item_screen(origin, d.page, r) {
+                    painter.rect_stroke(
+                        sr,
+                        CornerRadius::ZERO,
+                        Stroke::new(1.5, pal.accent),
+                        StrokeKind::Outside,
+                    );
+                }
+                let moved = (p - d.origin).length() > 2.0;
+                if moved || !down {
+                    out.item_rect = Some((d.id, r, !down));
+                }
+            }
+            if !down || released {
+                self.item_drag = None;
+            }
+            ui.ctx().request_repaint();
+        }
+
+        // Ongoing draw.
+        if let Some(d) = self.draw_drag {
+            if let (Some(p), Some(tl)) = (pointer, self.page_tl(origin, d.page)) {
+                let (x0, y0) = d.from;
+                let q = (p - tl) / self.zoom;
+                let (x1, y1) = (q.x as f64, q.y as f64);
+                let mut r = pm_layout::Rect {
+                    x: x0.min(x1),
+                    y: y0.min(y1),
+                    w: (x1 - x0).abs(),
+                    h: (y1 - y0).abs(),
+                };
+                let sr = Rect::from_min_size(
+                    tl + vec2(r.x as f32, r.y as f32) * self.zoom,
+                    vec2(r.w as f32, r.h as f32) * self.zoom,
+                );
+                painter.rect_stroke(
+                    sr,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, pal.accent),
+                    StrokeKind::Middle,
+                );
+                if !down {
+                    if r.w < 6.0 && r.h < 6.0 {
+                        // A click: default-sized item at the point.
+                        let (w, h) = if self.tool == Tool::Frame {
+                            (200.0, 120.0)
+                        } else {
+                            (100.0, 80.0)
+                        };
+                        r = pm_layout::Rect { x: x0, y: y0, w, h };
+                    }
+                    out.drawn = Some((self.tool, d.page, r));
+                    self.draw_drag = None;
+                }
+            } else if !down {
+                self.draw_drag = None;
+            }
+            ui.ctx().request_repaint();
+        }
+        if over_canvas && self.tool.draws() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+        }
+        if self.loaded.is_some() && over_canvas {
+            if let Some(p) = pointer {
+                painter.text(
+                    p + vec2(12.0, 12.0),
+                    Align2::LEFT_TOP,
+                    "Click or drag to place text",
+                    FontId::proportional(11.0),
+                    pal.accent,
+                );
+            }
+        }
+    }
+
+    /// Page and page coordinates under a screen point.
+    fn hit_pages(&self, layout: &LayoutResult, origin: Pos2, p: Pos2) -> Option<(usize, f64, f64)> {
+        self.hit(layout, origin, p)
     }
 }
 

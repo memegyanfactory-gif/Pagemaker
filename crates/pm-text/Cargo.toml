@@ -9,5 +9,5 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-hypher = { version = "0.1.8", default-features = false, features = ["english"] }
+hypher = { version = "0.1.8", default-features = false, features = ["english", "alloc"] }
 rustybuzz = "0.20.1"

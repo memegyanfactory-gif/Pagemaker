@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use pm_layout::{GlyphRun, PageLayout};
+use pm_layout::{GlyphRun, PageLayout, ShapeBox, ShapeKind};
 use pm_model::doc::{Asset, AssetId};
 use pm_text::font::{FontBook, FontId};
 use tiny_skia::{
@@ -161,6 +161,9 @@ pub fn render_page_with(
     let [r, g, b, a] = ink.0;
     paint.set_color_rgba8(r, g, b, a);
     paint.anti_alias = true;
+    for sh in &page.shapes {
+        draw_shape(&mut pixmap, sh, scale);
+    }
     for r in &page.rects {
         let mut p = Paint::default();
         p.set_color_rgba8(r.color[0], r.color[1], r.color[2], 255);
@@ -194,6 +197,35 @@ pub fn render_page_with(
             im.rect.x as f32 * scale,
             im.rect.y as f32 * scale,
         );
+        let clip = {
+            let c = im.clip;
+            let full = c.x <= im.rect.x + 0.01
+                && c.y <= im.rect.y + 0.01
+                && c.right() >= im.rect.right() - 0.01
+                && c.bottom() >= im.rect.bottom() - 0.01;
+            if full {
+                None
+            } else {
+                let mut m = tiny_skia::Mask::new(pixmap.width(), pixmap.height());
+                if let (Some(m), Some(r)) = (
+                    m.as_mut(),
+                    Rect::from_xywh(
+                        c.x as f32 * scale,
+                        c.y as f32 * scale,
+                        c.w as f32 * scale,
+                        c.h as f32 * scale,
+                    ),
+                ) {
+                    m.fill_path(
+                        &PathBuilder::from_rect(r),
+                        FillRule::Winding,
+                        true,
+                        Transform::identity(),
+                    );
+                }
+                m
+            }
+        };
         let quality = if sx < 1.0 {
             FilterQuality::Bicubic
         } else {
@@ -208,7 +240,7 @@ pub fn render_page_with(
                 ..PixmapPaint::default()
             },
             t,
-            None,
+            clip.as_ref(),
         );
     }
     let default_text = [0x1a, 0x1a, 0x1a];
@@ -222,6 +254,77 @@ pub fn render_page_with(
         }
     }
     Some(pixmap)
+}
+
+/// Fill and stroke a page-item shape.
+fn draw_shape(pixmap: &mut Pixmap, sh: &ShapeBox, scale: f32) {
+    let r = sh.rect;
+    let (x, y, w, h) = (
+        r.x as f32 * scale,
+        r.y as f32 * scale,
+        (r.w as f32 * scale).max(0.5),
+        (r.h as f32 * scale).max(0.5),
+    );
+    let path = match sh.kind {
+        ShapeKind::Rect { radius } => {
+            let rad = (radius as f32 * scale).min(w / 2.0).min(h / 2.0);
+            if rad > 0.0 {
+                rounded_rect(x, y, w, h, rad)
+            } else {
+                Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect)
+            }
+        }
+        ShapeKind::Ellipse => Rect::from_xywh(x, y, w, h).and_then(PathBuilder::from_oval),
+        ShapeKind::Line { rising } => {
+            let mut pb = PathBuilder::new();
+            if rising {
+                pb.move_to(x, y + h);
+                pb.line_to(x + w, y);
+            } else {
+                pb.move_to(x, y);
+                pb.line_to(x + w, y + h);
+            }
+            pb.finish()
+        }
+    };
+    let Some(path) = path else {
+        return;
+    };
+    if let Some(c) = sh.fill {
+        if !matches!(sh.kind, ShapeKind::Line { .. }) {
+            let mut p = Paint::default();
+            p.set_color_rgba8(c[0], c[1], c[2], 255);
+            p.anti_alias = true;
+            pixmap.fill_path(&path, &p, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+    if let Some((c, width)) = sh.stroke {
+        let mut p = Paint::default();
+        p.set_color_rgba8(c[0], c[1], c[2], 255);
+        p.anti_alias = true;
+        let stroke = tiny_skia::Stroke {
+            width: (width as f32 * scale).max(1.0),
+            ..Default::default()
+        };
+        pixmap.stroke_path(&path, &p, &stroke, Transform::identity(), None);
+    }
+}
+
+fn rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    // Cubic approximation of quarter circles.
+    let k = r * 0.552_284_8;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + k, y, x + w, y + r - k, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + k, x + w - r + k, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - k, y + h, x, y + h - r + k, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
 }
 
 fn draw_run(
