@@ -171,6 +171,9 @@ pub fn tabs(ui: &mut Ui, labels: &[&str], current: usize, pal: &Palette) -> Opti
             theme::medium(11.5),
             if i == current { pal.text } else { pal.muted },
         );
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, i == current, *l)
+        });
         if resp.clicked() {
             clicked = Some(i);
         }

@@ -1,0 +1,200 @@
+//! Headless UI tests: drive the real app with egui_kittest (simulated clicks and
+//! keys, no window), and render screenshots for visual review.
+//!
+//! `cargo test -p pm-app` runs the checks; `cargo test -p pm-app shots -- --ignored`
+//! also writes PNGs of each screen to `target/ui-shots/`.
+
+use eframe::egui::{vec2, Event, Key, Modifiers, PointerButton, Pos2};
+use egui_kittest::kittest::Queryable;
+use egui_kittest::Harness;
+use pm_model::doc::Role;
+
+use crate::app::App;
+
+fn harness() -> Harness<'static, App> {
+    Harness::builder()
+        .with_size(vec2(1440.0, 900.0))
+        .wgpu()
+        .build_eframe(|cc| App::new_for_tests(cc))
+}
+
+fn shot(h: &mut Harness<App>, name: &str) {
+    if std::env::var_os("PM_UI_SHOTS").is_none() {
+        return;
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/ui-shots");
+    let _ = std::fs::create_dir_all(&dir);
+    match h.render() {
+        Ok(img) => {
+            let _ = img.save(dir.join(format!("{name}.png")));
+        }
+        Err(e) => eprintln!("render failed: {e}"),
+    }
+}
+
+fn click_at(h: &mut Harness<App>, p: Pos2, double: bool) {
+    let ev = |pressed| Event::PointerButton {
+        pos: p,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.input_mut().events.push(Event::PointerMoved(p));
+    h.run_steps(2);
+    let n = if double { 2 } else { 1 };
+    for _ in 0..n {
+        h.input_mut().events.push(ev(true));
+        h.input_mut().events.push(ev(false));
+        h.run_steps(1);
+    }
+    h.run_steps(3);
+}
+
+fn key(h: &mut Harness<App>, k: Key, modifiers: Modifiers) {
+    h.key_press_modifiers(modifiers, k);
+    h.run_steps(4);
+}
+
+fn open_sample(h: &mut Harness<App>) {
+    h.run_steps(3);
+    h.get_by_label("Try the sample").click();
+    h.run_steps(6);
+    assert!(!h.state().show_start, "start screen should close");
+}
+
+/// Screen point at the centre of a block's first area.
+fn block_point(h: &Harness<App>, role: Role) -> (pm_model::doc::BlockId, Pos2) {
+    let app = h.state();
+    let id = app.doc.stories[0]
+        .blocks
+        .iter()
+        .find(|b| b.role == role)
+        .expect("block with role")
+        .id;
+    let (page, area) = app.layout.find_block(id).expect("laid out");
+    let r = app.canvas.screen_rect(page, area).expect("on screen");
+    (id, r.center())
+}
+
+#[test]
+fn start_screen_then_sample() {
+    let mut h = harness();
+    h.run_steps(3);
+    assert!(h.state().show_start);
+    shot(&mut h, "01-start");
+    open_sample(&mut h);
+    assert!(h.state().layout.pages.len() >= 2);
+    shot(&mut h, "02-sample");
+}
+
+#[test]
+fn click_selects_and_inspector_shows_it() {
+    let mut h = harness();
+    open_sample(&mut h);
+    let (id, p) = block_point(&h, Role::Paragraph);
+    click_at(&mut h, p, false);
+    assert_eq!(h.state().selected, Some(id));
+    let _ = h.get_by_label("Selection");
+    shot(&mut h, "03-selected");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert_eq!(h.state().selected, None);
+}
+
+#[test]
+fn double_click_edits_text_live_and_undo_restores() {
+    let mut h = harness();
+    open_sample(&mut h);
+    let (id, p) = block_point(&h, Role::Paragraph);
+    let before = h.state().doc.block(id).unwrap().text();
+    click_at(&mut h, p, true);
+    assert_eq!(h.state().editing.as_ref().map(|e| e.block), Some(id));
+    // Type at the end of the paragraph.
+    key(&mut h, Key::End, Modifiers::COMMAND);
+    h.input_mut().events.push(Event::Text(" Added words.".into()));
+    h.run_steps(4);
+    let after = h.state().doc.block(id).unwrap().text();
+    assert!(after.ends_with("Added words."), "{after}");
+    shot(&mut h, "04-editing");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(h.state().editing.is_none());
+    // One undo step restores the paragraph.
+    key(&mut h, Key::Z, Modifiers::COMMAND);
+    assert_eq!(h.state().doc.block(id).unwrap().text(), before);
+}
+
+#[test]
+fn page_size_chip_relayouts_and_undoes() {
+    let mut h = harness();
+    open_sample(&mut h);
+    let w_a5 = h.state().doc.setup.size.width;
+    let body_a5 = h.state().doc.styles.body.font_size;
+    let gen = h.state().generation;
+    h.get_by_label("A6").click();
+    h.run_steps(4);
+    assert!(h.state().doc.setup.size.width < w_a5);
+    // The template re-fits the text to the smaller page.
+    assert!(h.state().doc.styles.body.font_size < body_a5);
+    assert!(h.state().generation > gen);
+    assert_eq!(h.state().layout.overset_lines, 0);
+    shot(&mut h, "05-a6");
+    key(&mut h, Key::Z, Modifiers::COMMAND);
+    assert_eq!(h.state().doc.setup.size.width, w_a5);
+}
+
+#[test]
+fn template_and_tabs_render() {
+    let mut h = harness();
+    open_sample(&mut h);
+    h.get_by_label("Report").click();
+    h.run_steps(4);
+    assert_eq!(h.state().doc.styles.template, "Report");
+    shot(&mut h, "06-report");
+    h.get_by_label("Styles").click();
+    h.run_steps(4);
+    let _ = h.get_by_label("Paragraph styles");
+    shot(&mut h, "07-styles");
+    h.get_by_label("AI").click();
+    h.run_steps(4);
+    shot(&mut h, "08-ai");
+    h.get_by_label("Outline").click();
+    h.run_steps(4);
+    shot(&mut h, "09-outline");
+}
+
+#[test]
+fn delete_key_removes_block_and_role_change_works() {
+    let mut h = harness();
+    open_sample(&mut h);
+    let (id, p) = block_point(&h, Role::Paragraph);
+    click_at(&mut h, p, false);
+    {
+        let app = h.state_mut();
+        app.apply(
+            "Make heading",
+            pm_model::edit::Command::SetRole {
+                block: id,
+                role: Role::Heading(2),
+            },
+        );
+    }
+    h.run_steps(3);
+    assert_eq!(h.state().doc.block(id).unwrap().role, Role::Heading(2));
+    key(&mut h, Key::Delete, Modifiers::NONE);
+    assert!(h.state().doc.block(id).is_none());
+    key(&mut h, Key::Z, Modifiers::COMMAND);
+    assert!(h.state().doc.block(id).is_some());
+}
+
+#[test]
+fn export_dialog_opens() {
+    let mut h = harness();
+    open_sample(&mut h);
+    h.get_by_label("Export PDF").click();
+    h.run_steps(4);
+    assert!(h.state().export_dialog.is_some());
+    let _ = h.get_by_label("Print shop");
+    shot(&mut h, "10-export");
+    let d = h.state().export_dialog.clone().unwrap();
+    let bytes = h.state().pdf_bytes(&d);
+    assert!(bytes.starts_with(b"%PDF"));
+}

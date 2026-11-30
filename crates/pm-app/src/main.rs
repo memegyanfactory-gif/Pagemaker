@@ -12,6 +12,9 @@ mod settings;
 mod theme;
 mod widgets;
 
+#[cfg(test)]
+mod ui_tests;
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()

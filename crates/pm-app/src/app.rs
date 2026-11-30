@@ -113,6 +113,8 @@ pub struct App {
     last_autosave: Instant,
     autosave_path: PathBuf,
     pub(crate) confirm_close: bool,
+    /// Autosave and settings writes enabled (off in tests).
+    persistent: bool,
     allow_close: bool,
     pub(crate) export_dialog: Option<ExportDialog>,
 }
@@ -123,8 +125,23 @@ fn spend_path() -> PathBuf {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
+        App::build(cc, Settings::load(), true)
+    }
+
+    /// Fresh settings, no stored key, no crash recovery or autosave (UI tests).
+    #[cfg(test)]
+    pub fn new_for_tests(cc: &eframe::CreationContext<'_>) -> App {
+        let settings = Settings {
+            dark: Some(false),
+            ..Settings::default()
+        };
+        let mut app = App::build(cc, settings, false);
+        app.ai.api_key = None;
+        app
+    }
+
+    fn build(cc: &eframe::CreationContext<'_>, settings: Settings, persistent: bool) -> App {
         theme::install_fonts(&cc.egui_ctx);
-        let settings = Settings::load();
         let dark = settings
             .dark
             .unwrap_or_else(|| cc.egui_ctx.global_style().visuals.dark_mode);
@@ -142,7 +159,11 @@ impl App {
         ai.monthly_cap_usd = settings.monthly_cap_usd;
         let mut canvas = Canvas::default();
         canvas.show_guides = settings.show_guides;
-        let recover = pm_file::recoverable();
+        let recover = if persistent {
+            pm_file::recoverable()
+        } else {
+            Vec::new()
+        };
         let autosave_path = pm_file::autosave_dir().join(format!(
             "session-{}.{}",
             std::process::id(),
@@ -188,6 +209,7 @@ impl App {
             last_autosave: Instant::now(),
             autosave_path,
             confirm_close: false,
+            persistent,
             allow_close: false,
             export_dialog: None,
         };
@@ -921,7 +943,7 @@ impl App {
     }
 
     fn autosave(&mut self) {
-        if !self.dirty || self.last_autosave.elapsed().as_secs() < 30 {
+        if !self.persistent || !self.dirty || self.last_autosave.elapsed().as_secs() < 30 {
             return;
         }
         self.last_autosave = Instant::now();
@@ -1142,7 +1164,7 @@ impl App {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context, view: egui::Vec2) {
-        let typing = ctx.memory(|m| m.focused().is_some());
+        let typing = ctx.egui_wants_keyboard_input();
         let k = ctx.input(|i| {
             let c = i.modifiers.command;
             let sh = i.modifiers.shift;

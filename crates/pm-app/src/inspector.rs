@@ -135,7 +135,7 @@ impl App {
             section_title(ui, "Selection", &pal);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .small_button("✕")
+                    .small_button("×")
                     .on_hover_text("Deselect  Esc")
                     .clicked()
                 {
@@ -414,7 +414,10 @@ impl App {
                         theme::medium(11.0),
                         if on { pal.accent } else { pal.text },
                     );
-                    let resp = resp.on_hover_text(templates::describe(t));
+                    resp.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, on, *t)
+                });
+                let resp = resp.on_hover_text(templates::describe(t));
                     if resp.clicked() {
                         pick = Some(*t);
                     }

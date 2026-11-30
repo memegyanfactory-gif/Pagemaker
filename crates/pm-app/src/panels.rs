@@ -400,7 +400,7 @@ impl App {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, pal.canvas);
         let hovering_file = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
-        let card = egui::Rect::from_center_size(rect.center(), vec2(520.0, 420.0));
+        let card = egui::Rect::from_center_size(rect.center(), vec2(520.0, 440.0));
         ui.painter()
             .rect_filled(card, CornerRadius::same(14), pal.panel);
         ui.painter().rect_stroke(
@@ -409,7 +409,7 @@ impl App {
             Stroke::new(1.0, pal.border),
             StrokeKind::Inside,
         );
-        let drop = egui::Rect::from_min_size(card.min + vec2(28.0, 96.0), vec2(464.0, 150.0));
+        let drop = egui::Rect::from_min_size(card.min + vec2(28.0, 116.0), vec2(464.0, 150.0));
         ui.painter().rect_filled(
             drop,
             CornerRadius::same(10),
@@ -445,7 +445,7 @@ impl App {
             RichText::new("Drop in a document. It comes back as a beautifully set book, report or newsletter — at any page size.")
                 .color(pal.muted),
         );
-        ui.add_space(30.0);
+        ui.add_space(50.0);
         ui.vertical_centered(|ui| {
             ui.add_space(26.0);
             draw_icon(
