@@ -12,7 +12,8 @@ use eframe::egui::{
     StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use pm_layout::{LayoutResult, PageLayout};
-use pm_render::{render_page, GlyphCache, Ink};
+use pm_model::doc::{Asset, BlockId};
+use pm_render::{render_page_with, GlyphCache, ImageCache, Ink};
 use pm_text::font::FontBook;
 
 use crate::theme::Palette;
@@ -31,6 +32,25 @@ pub enum Tool {
     Select,
     Text,
     Hand,
+}
+
+/// What the app wants highlighted on the canvas.
+#[derive(Default)]
+pub struct Overlay<'a> {
+    pub selected: Option<BlockId>,
+    /// Blocks to review after an import (low confidence).
+    pub flagged: &'a [BlockId],
+    /// Block being edited in place (drawn with a stronger outline).
+    pub editing: Option<BlockId>,
+}
+
+/// Pointer events on pages, in page coordinates (points).
+#[derive(Default, Debug, Clone, Copy)]
+pub struct CanvasOut {
+    pub clicked: Option<(usize, f64, f64)>,
+    pub double_clicked: Option<(usize, f64, f64)>,
+    /// A click on the pasteboard (outside every page).
+    pub clicked_empty: bool,
 }
 
 struct PageTexture {
@@ -52,6 +72,9 @@ pub struct Canvas {
     pub current_page: usize,
     textures: HashMap<usize, PageTexture>,
     glyphs: GlyphCache,
+    pub images: ImageCache,
+    /// Screen position of the canvas origin in the last frame.
+    last_origin: Pos2,
     last_zoom_change: Instant,
     /// Page origins in document points (top-left of each page's trim).
     placements: Vec<Pos2>,
@@ -71,6 +94,8 @@ impl Default for Canvas {
             current_page: 0,
             textures: HashMap::new(),
             glyphs: GlyphCache::default(),
+            images: ImageCache::default(),
+            last_origin: Pos2::ZERO,
             last_zoom_change: Instant::now(),
             placements: Vec::new(),
             placements_generation: u64::MAX,
@@ -127,6 +152,31 @@ impl Canvas {
         origin + self.pan + p.to_vec2() * self.zoom
     }
 
+    /// Screen rectangle of a rectangle on a page (as of the last frame).
+    pub fn screen_rect(&self, page: usize, r: pm_layout::Rect) -> Option<Rect> {
+        let pos = *self.placements.get(page)?;
+        let min = self.to_screen(self.last_origin, pos) + vec2(r.x as f32, r.y as f32) * self.zoom;
+        Some(Rect::from_min_size(
+            min,
+            vec2(r.w as f32, r.h as f32) * self.zoom,
+        ))
+    }
+
+    /// Page and page coordinates under a screen point.
+    fn hit(&self, layout: &LayoutResult, origin: Pos2, p: Pos2) -> Option<(usize, f64, f64)> {
+        for (i, page) in layout.pages.iter().enumerate() {
+            let pos = *self.placements.get(i)?;
+            let tl = self.to_screen(origin, pos);
+            let r =
+                Rect::from_min_size(tl, vec2(page.width as f32, page.height as f32) * self.zoom);
+            if r.contains(p) {
+                let d = (p - tl) / self.zoom;
+                return Some((i, d.x as f64, d.y as f64));
+            }
+        }
+        None
+    }
+
     fn set_zoom_around(&mut self, new_zoom: f32, anchor: Vec2) {
         let new_zoom = new_zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         // Keep the document point under `anchor` fixed.
@@ -152,8 +202,11 @@ impl Canvas {
         generation: u64,
         facing: bool,
         book: &FontBook,
+        assets: &[Asset],
+        overlay: &Overlay,
         pal: &Palette,
-    ) {
+    ) -> CanvasOut {
+        let mut out = CanvasOut::default();
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, CornerRadius::ZERO, pal.canvas);
@@ -165,6 +218,7 @@ impl Canvas {
             self.placements_generation = generation;
         }
         let origin = rect.min;
+        self.last_origin = origin;
         let view = rect.size();
 
         // Fit / scroll requests.
@@ -278,7 +332,15 @@ impl Canvas {
                 // until tiled rendering lands.
                 let cap = (24e6 / (page.width * page.height)).sqrt() as f32;
                 let scale = target_scale.min(cap);
-                if let Some(pm) = render_page(page, book, &mut self.glyphs, scale, Ink::default()) {
+                if let Some(pm) = render_page_with(
+                    page,
+                    book,
+                    &mut self.glyphs,
+                    &mut self.images,
+                    assets,
+                    scale,
+                    Ink::default(),
+                ) {
                     let image = ColorImage::from_rgba_premultiplied(
                         [pm.width() as usize, pm.height() as usize],
                         pm.data(),
@@ -317,6 +379,49 @@ impl Canvas {
             if self.show_guides {
                 draw_guides(&painter, page, page_rect, self.zoom, pal);
             }
+            // Selection, hover and review highlights.
+            let to = |r: pm_layout::Rect| {
+                Rect::from_min_size(
+                    page_rect.min + vec2(r.x as f32, r.y as f32) * self.zoom,
+                    vec2(r.w as f32, r.h as f32) * self.zoom,
+                )
+                .expand(3.0)
+            };
+            let hover_doc = hover.filter(|h| page_rect.contains(*h)).map(|h| {
+                let d = (h - page_rect.min) / self.zoom;
+                (d.x as f64, d.y as f64)
+            });
+            for a in &page.blocks {
+                let r = to(a.rect);
+                if overlay.flagged.contains(&a.block) {
+                    painter.rect_filled(
+                        Rect::from_min_max(
+                            r.left_top() - vec2(4.0, 0.0),
+                            r.left_bottom() - vec2(1.5, 0.0),
+                        ),
+                        CornerRadius::same(1),
+                        pal.warn,
+                    );
+                }
+                if overlay.selected == Some(a.block) || overlay.editing == Some(a.block) {
+                    painter.rect_stroke(
+                        r,
+                        CornerRadius::same(3),
+                        Stroke::new(1.5, pal.accent),
+                        StrokeKind::Outside,
+                    );
+                } else if self.tool != Tool::Hand
+                    && !panning
+                    && hover_doc.is_some_and(|(x, y)| a.rect.contains(x, y))
+                {
+                    painter.rect_stroke(
+                        r,
+                        CornerRadius::same(3),
+                        Stroke::new(1.0, pal.accent.gamma_multiply(0.45)),
+                        StrokeKind::Outside,
+                    );
+                }
+            }
         }
         // Drop textures for pages that no longer exist.
         let n = layout.pages.len();
@@ -328,6 +433,18 @@ impl Canvas {
             ui.ctx().request_repaint();
         }
 
+        // Clicks select blocks (Select and Text tools); panning gestures do not.
+        if !panning && self.tool != Tool::Hand {
+            if let Some(p) = resp.interact_pointer_pos() {
+                if resp.double_clicked() {
+                    out.double_clicked = self.hit(layout, origin, p);
+                } else if resp.clicked() {
+                    out.clicked = self.hit(layout, origin, p);
+                    out.clicked_empty = out.clicked.is_none();
+                }
+            }
+        }
+
         if layout.overset_lines > 0 {
             painter.text(
                 rect.left_bottom() + vec2(16.0, -16.0),
@@ -337,6 +454,7 @@ impl Canvas {
                 pal.danger,
             );
         }
+        out
     }
 }
 

@@ -1,11 +1,11 @@
 //! Render the sample document to PNG and PDF for visual checks:
 //! `cargo run -p pm-render --release --example snapshot -- <out-dir> [preset] [columns]`
-use pm_layout::{layout, FlowOptions, Fonts, LayoutCache};
+use pm_layout::{layout, FlowOptions, LayoutCache};
 use pm_model::doc::{Document, StyleSheet};
 use pm_model::page::{find_preset, PageSetup};
 use pm_model::units::Pt;
 use pm_render::{render_page, GlyphCache, Ink};
-use pm_text::font::{load_bundled_serif, FontBook};
+use pm_text::font::{load_bundled, FontBook};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -15,9 +15,7 @@ fn main() {
     std::fs::create_dir_all(&out).unwrap();
     let src = include_str!("../../../assets/samples/welcome.md");
     let mut book = FontBook::default();
-    let fonts = Fonts {
-        text: load_bundled_serif(&mut book).unwrap(),
-    };
+    let fonts = load_bundled(&mut book).unwrap();
     let mut setup = PageSetup::for_preset(&find_preset(&preset).expect("preset"));
     setup.columns = columns;
     setup.facing_pages = true;

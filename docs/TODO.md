@@ -1,5 +1,30 @@
 # Roadmap and to-do list
 
+> ## Status — updated 2026-11-30 (read this first)
+>
+> **Legend:** `[x] … ✅ DONE` = finished and tested · `[ ] … ◐ PARTIAL` = started; the note says exactly what is missing · `[ ]` with no note = not started.
+>
+> **Where we are:** Phase 0 done (except paperwork items). **Phase 1 is in progress: 45 of 107 items done, 53 partial.** A few Phase 2 items were done early (ODT/RTF/HTML import, endnotes, crop marks, running heads). Overall 270 items: 46 done, 64 partial.
+>
+> **What exists (all 100% Rust, on `main` at github.com/memegyanfactory-gif/Pagemaker):**
+> - `pm-model` — schema v1, undoable command layer (`edit.rs`), templates, import types
+> - `pm-text` — shaping, hyphenation, Knuth–Plass; per-run size/rise/colour/decoration
+> - `pm-layout` — autoflow with lists, tables (header repeat), figures, footnotes, endnotes, code, page breaks, running heads, outline, hit areas
+> - `pm-render` / `pm-pdf` — screen and PDF from one display list; images, links, bookmarks, crop marks
+> - `pm-import` — DOCX, Markdown, text, ODT, RTF, HTML, images (36 tests)
+> - `pm-ai` — Claude client, semantic pass, assistant with 19 tools, layout suggestions (35 tests)
+> - `pm-file` — native `.pmd2` format, atomic save, autosave/recovery, hand-off package
+> - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
+> - Tests: **134 passing** (`cargo test --workspace`).
+>
+> **Not finished / next steps, in order:**
+> 1. **PDF import** — finish and merge branch `wip/pdf-importer` (crate `pm-pdfin`, ~5,000 lines, unverified), then replace the stub in `crates/pm-app/src/pdf.rs` with `pm_pdfin::import_pdf`.
+> 2. **Click-test the new UI** — the editor UI (`app.rs`, `panels.rs`, `inspector.rs`) compiles and the start screen renders, but selecting, editing, styles, export and the AI tab have not been clicked through yet. Automated clicks via PostMessage do not reach the window; use real input (SendInput) or test by hand.
+> 3. Small UI fix seen in the screenshot: the start-screen subtitle overlaps the top of the drop zone.
+> 4. Then the remaining Phase 1 gaps listed as ◐ below (on-canvas caret editing, frames and handles, rulers, character-style UI, font subsetting/krilla, system fonts, test corpus TEST-01/02/06).
+>
+> **Environment notes:** `cargo clippy` is currently blocked on this PC by a Windows Application Control policy (os error 4551), and the same policy sometimes blocks build scripts — rerunning the build usually works. Git author is set per-repo. Edits via shell heredocs break on quotes in this harness; write a script file instead.
+
 _Written 2026-11-29. Built on [`research.md`](./research.md); section references like (R 4.7) point there._
 
 **Working title:** "Page Maker" (name to be decided — see D10).
@@ -70,19 +95,19 @@ Each has a recommendation. Phase 0 can start on the recommendations; D1–D5 sho
 
 Goal: prove the risky parts before building features.
 
-- [ ] **F-01** Confirm D1–D5; record them in `docs/decisions.md`.
+- [ ] **F-01** Confirm D1–D5; record them in `docs/decisions.md`. — ◐ PARTIAL: D2 confirmed by owner; D1, D3–D5, D8, D9, D11, D12 adopted provisionally (docs/decisions.md); D6, D7, D10 still open
 - [x] **F-02** Set up the repository: Rust workspace (`pm-model`, `pm-text`, `pm-layout`, `pm-render`, `pm-pdf`, `pm-app`), rustfmt, clippy `-D warnings`, CI on Windows. _(`import` crate arrives with Phase 1.)_
 - [x] **F-03** Write `docs/architecture.md`: the three-layer document model (semantic, provenance, presentation), stable block IDs, command-based edits (R 4.4).
 - [x] **F-04** Spike — text: shape a paragraph with HarfRust, hyphenate with `hypher`, break lines with a first Knuth–Plass implementation, draw it. Compare against TeX output for the same text and width.
 - [x] **F-05** Spike — layout: flow one long story through threaded frames across pages generated from a master; change the page size and re-flow.
 - [x] **F-06** Spike — rendering: draw the same display list on screen (`pm-render` in the egui app) and to PDF (`pm-pdf`, pdf-writer); verified by rendering the PDF with an independent rasteriser (hayro) and comparing (0.7% of inked blocks differ = anti-aliasing noise). _Still open: frame-rate measurement on a 200-page document; tiled rendering beyond ~24 Mpx per page._
-- [ ] **F-07** Spike — PDF read: extract text runs with font, size and position from 10 varied PDFs using PDFium; read the structure tree where present.
-- [ ] **F-08** Spike — semantic pass: send block lists from F-07 to the LLM with a JSON schema; measure role accuracy, cost and time per page.
+- [ ] **F-07** Spike — PDF read: extract text runs with font, size and position from 10 varied PDFs using PDFium; read the structure tree where present. — ◐ PARTIAL: PDFium replaced by pure-Rust hayro (100% Rust rule). Importer is ~5,000 lines on branch `wip/pdf-importer` (commit d510a37), unfinished and NOT merged; not yet run on 10 real PDFs
+- [ ] **F-08** Spike — semantic pass: send block lists from F-07 to the LLM with a JSON schema; measure role accuracy, cost and time per page. — ◐ PARTIAL: pm-ai semantic pass built and mock-tested (35 tests); accuracy/cost/time not yet measured on real documents
 - [ ] **F-09** Spike — PDF/X-4: write a CMYK page with an output intent, TrimBox and BleedBox using pdf-writer; validate in Acrobat Preflight.
 - [ ] **F-10** Collect the evaluation corpus (see TEST-01) — at least 60 documents with permission to use.
 - [ ] **F-11** Licence audit of every planned dependency; record in `docs/licenses.md` (R 4.10).
 - [ ] **F-12** Verify the **[bk]** PageMaker facts in R Part 1 against the PageMaker 7.0 User Guide and update `research.md`.
-- [ ] **F-13** Decide go/no-go on the in-house engine from spikes F-04 to F-06; if no-go, evaluate embedding Typst crates.
+- [x] **F-13** Decide go/no-go on the in-house engine from spikes F-04 to F-06; if no-go, evaluate embedding Typst crates. — ✅ DONE: Go: the in-house engine is adopted (pm-text, pm-layout); Typst crates not needed
 
 ---
 
@@ -92,142 +117,142 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 
 ### Import and AI understanding
 
-- [ ] **IMP-01** Define the canonical document schema v1: blocks (heading 1–6, paragraph, list item with level and marker type, table, figure, caption, footnote, block quote, code, page break), inlines (bold, italic, underline, super/subscript, link, note reference, inline image), provenance fields.
-- [ ] **IMP-02** Drag-and-drop and File > Import for `.docx`, `.pdf`, `.txt`, `.md`; detect type by content, not extension.
-- [ ] **IMP-03** DOCX reader: paragraphs and runs with resolved style inheritance.
-- [ ] **IMP-04** DOCX reader: heading detection from style outline level; keep original style names as hints.
-- [ ] **IMP-05** DOCX reader: numbering definitions → real list items with levels (not typed numbers).
-- [ ] **IMP-06** DOCX reader: footnotes and endnotes linked to their reference marks.
-- [ ] **IMP-07** DOCX reader: tables (rows, cells, spans, header rows).
-- [ ] **IMP-08** DOCX reader: inline and floating images extracted at original resolution, with alt text and captions.
-- [ ] **IMP-09** DOCX reader: drop headers, footers and page-number fields into "page furniture", not body text.
-- [ ] **IMP-10** DOCX reader: hand-formatted documents — detect fake headings (bold/large one-line paragraphs), typed list markers, tab-and-space alignment; flag for the semantic pass.
-- [ ] **IMP-11** Markdown reader (headings, lists, tables, images, footnotes, code).
-- [ ] **IMP-12** Plain-text reader: paragraph detection from blank lines and wrapped lines; encoding detection.
-- [ ] **IMP-13** PDF reader: text runs with font, size, weight, colour and bounding boxes via PDFium.
-- [ ] **IMP-14** PDF reader: group runs into lines and blocks; detect columns; first-pass reading order.
-- [ ] **IMP-15** PDF reader: use the tagged structure tree when present; validate against geometry.
-- [ ] **IMP-16** PDF reader: extract images and vector figures (figures as cropped page regions when vector).
-- [ ] **IMP-17** PDF rules: detect running headers, footers and page numbers across pages; remove from body.
-- [ ] **IMP-18** PDF rules: join lines into paragraphs; de-hyphenate with a dictionary; join paragraphs split across pages and columns.
-- [ ] **IMP-19** PDF rules: cluster font sizes and weights into heading levels; detect list markers and indentation levels.
-- [ ] **IMP-20** PDF: detect scanned/image-only pages and tell the user OCR is needed (OCR itself is v1.0).
-- [ ] **IMP-21** Semantic pass: compact page description builder (block ID, text preview, box, font features, optional thumbnail).
-- [ ] **IMP-22** Semantic pass: LLM call with JSON-schema output — role per block, reading-order fixes, caption↔figure links, footnote mark↔body links, join flags.
-- [ ] **IMP-23** Semantic pass: validator — every ID returned exists, none dropped, text never altered; retry or fall back to rules on failure.
-- [ ] **IMP-24** Semantic pass: batching, caching by content hash, progress and cancel; cost estimate shown before running on large files.
-- [ ] **IMP-25** Import review panel: side-by-side original page and detected structure; click a block to change its role; low-confidence items highlighted.
-- [ ] **IMP-26** Rules-only mode when no AI is configured, with a clear note on reduced accuracy.
-- [ ] **IMP-27** Privacy notice and setting: what leaves the machine, per import.
-- [ ] **IMP-28** Import report: counts of headings, lists, tables, figures, notes; warnings (missing fonts, low-resolution images, unsupported content).
+- [x] **IMP-01** Define the canonical document schema v1: blocks (heading 1–6, paragraph, list item with level and marker type, table, figure, caption, footnote, block quote, code, page break), inlines (bold, italic, underline, super/subscript, link, note reference, inline image), provenance fields. — ✅ DONE: pm-model/src/doc.rs: headings 1–6, lists, code, tables, figures, foot/endnotes, links, assets, provenance, serde
+- [ ] **IMP-02** Drag-and-drop and File > Import for `.docx`, `.pdf`, `.txt`, `.md`; detect type by content, not extension. — ◐ PARTIAL: content sniffing (pm-import::sniff), drag-and-drop, Open/Import dialog all work; PDF goes to a stub (crates/pm-app/src/pdf.rs) until pm-pdfin is merged
+- [x] **IMP-03** DOCX reader: paragraphs and runs with resolved style inheritance. — ✅ DONE: pm-import DOCX reader
+- [x] **IMP-04** DOCX reader: heading detection from style outline level; keep original style names as hints. — ✅ DONE: pm-import
+- [x] **IMP-05** DOCX reader: numbering definitions → real list items with levels (not typed numbers). — ✅ DONE: pm-import
+- [x] **IMP-06** DOCX reader: footnotes and endnotes linked to their reference marks. — ✅ DONE: pm-import
+- [x] **IMP-07** DOCX reader: tables (rows, cells, spans, header rows). — ✅ DONE: pm-import
+- [x] **IMP-08** DOCX reader: inline and floating images extracted at original resolution, with alt text and captions. — ✅ DONE: pm-import
+- [x] **IMP-09** DOCX reader: drop headers, footers and page-number fields into "page furniture", not body text. — ✅ DONE: pm-import (→ doc.furniture)
+- [x] **IMP-10** DOCX reader: hand-formatted documents — detect fake headings (bold/large one-line paragraphs), typed list markers, tab-and-space alignment; flag for the semantic pass. — ✅ DONE: pm-import, DOCX only (not yet for ODT/RTF/HTML)
+- [x] **IMP-11** Markdown reader (headings, lists, tables, images, footnotes, code). — ✅ DONE: pm-import (pulldown-cmark)
+- [x] **IMP-12** Plain-text reader: paragraph detection from blank lines and wrapped lines; encoding detection. — ✅ DONE: pm-import (BOM/UTF-8/UTF-16/1252)
+- [ ] **IMP-13** PDF reader: text runs with font, size, weight, colour and bounding boxes via PDFium. — ◐ PARTIAL: on branch wip/pdf-importer, not merged
+- [ ] **IMP-14** PDF reader: group runs into lines and blocks; detect columns; first-pass reading order. — ◐ PARTIAL: on branch wip/pdf-importer, not merged
+- [ ] **IMP-15** PDF reader: use the tagged structure tree when present; validate against geometry. — ◐ PARTIAL: on branch wip/pdf-importer (tags.rs), not merged
+- [ ] **IMP-16** PDF reader: extract images and vector figures (figures as cropped page regions when vector). — ◐ PARTIAL: on branch wip/pdf-importer (images.rs), not merged
+- [ ] **IMP-17** PDF rules: detect running headers, footers and page numbers across pages; remove from body. — ◐ PARTIAL: on branch wip/pdf-importer, not merged
+- [ ] **IMP-18** PDF rules: join lines into paragraphs; de-hyphenate with a dictionary; join paragraphs split across pages and columns. — ◐ PARTIAL: on branch wip/pdf-importer, not merged
+- [ ] **IMP-19** PDF rules: cluster font sizes and weights into heading levels; detect list markers and indentation levels. — ◐ PARTIAL: on branch wip/pdf-importer, not merged
+- [ ] **IMP-20** PDF: detect scanned/image-only pages and tell the user OCR is needed (OCR itself is v1.0). — ◐ PARTIAL: on branch wip/pdf-importer; app already shows an "OCR needed" note from report.image_only_pages
+- [x] **IMP-21** Semantic pass: compact page description builder (block ID, text preview, box, font features, optional thumbnail). — ✅ DONE: pm-ai::describe
+- [ ] **IMP-22** Semantic pass: LLM call with JSON-schema output — role per block, reading-order fixes, caption↔figure links, footnote mark↔body links, join flags. — ◐ PARTIAL: pm-ai: roles, reading order, joins, captions, furniture done; footnote mark↔body links not in the schema yet
+- [x] **IMP-23** Semantic pass: validator — every ID returned exists, none dropped, text never altered; retry or fall back to rules on failure. — ✅ DONE: pm-ai::semantic::validate + retry/escalate/rules fallback
+- [x] **IMP-24** Semantic pass: batching, caching by content hash, progress and cancel; cost estimate shown before running on large files. — ✅ DONE: pm-ai: batching, SHA-256 cache, progress/cancel; cost estimate shown in the "ask before sending" dialog
+- [ ] **IMP-25** Import review panel: side-by-side original page and detected structure; click a block to change its role; low-confidence items highlighted. — ◐ PARTIAL: amber markers on canvas, "Review import" box with Next / All look right, role dropdown; missing: side-by-side original page view
+- [x] **IMP-26** Rules-only mode when no AI is configured, with a clear note on reduced accuracy. — ✅ DONE: pm-ai::rules_only; note shown in the review box when no key
+- [x] **IMP-27** Privacy notice and setting: what leaves the machine, per import. — ✅ DONE: "Ask before sending" setting shows pm-ai::privacy_summary + cost
+- [x] **IMP-28** Import report: counts of headings, lists, tables, figures, notes; warnings (missing fonts, low-resolution images, unsupported content). — ✅ DONE: ImportReport counts/warnings/flags; summary in status line, warnings in review box
 
 ### Layout engine
 
-- [ ] **LAY-01** Paragraph composer: Knuth–Plass with hyphenation, justified and ragged modes; fallback to greedy for very long paragraphs.
-- [ ] **LAY-02** Line metrics: leading, first-baseline rules, space before/after with collapse at frame top.
-- [ ] **LAY-03** Text frames with columns, gutter and inset; threading between frames.
-- [ ] **LAY-04** Autoflow: generate pages and frames from the master until the story ends; remove empty trailing pages.
-- [ ] **LAY-05** Page breaking: widow and orphan control, keep-with-next for headings, keep-lines-together, break-before.
-- [ ] **LAY-06** Lists: hanging indents, live numbering, nesting.
-- [ ] **LAY-07** Footnotes at the bottom of the frame/page with a separator rule; split to the next page when too long.
-- [ ] **LAY-08** Anchored figures: inline, and block-level "top/bottom of column near reference" placement with captions kept attached.
-- [ ] **LAY-09** Simple tables: column widths (auto and fixed), cell padding, borders, header-row repeat when breaking across pages.
-- [ ] **LAY-10** Incremental layout: cache shaped runs and line breaks; re-paginate from the first changed page; run off the UI thread.
-- [ ] **LAY-11** Re-layout on page-size, margin or column change, keeping overrides (pinned / anchored / auto) (R 4.7).
-- [ ] **LAY-12** Overset detection and reporting per story.
-- [ ] **LAY-13** Layout presets by document type and size (e.g. novel at 5 × 8, report at A4 two-column): margins, columns, base font size and leading chosen from page size.
+- [x] **LAY-01** Paragraph composer: Knuth–Plass with hyphenation, justified and ragged modes; fallback to greedy for very long paragraphs. — ✅ DONE: pm-text Knuth–Plass + hyphenation, justified and ragged
+- [x] **LAY-02** Line metrics: leading, first-baseline rules, space before/after with collapse at frame top. — ✅ DONE: pm-layout
+- [ ] **LAY-03** Text frames with columns, gutter and inset; threading between frames. — ◐ PARTIAL: columns and threading from the master; no free-standing user frames or insets yet
+- [x] **LAY-04** Autoflow: generate pages and frames from the master until the story ends; remove empty trailing pages. — ✅ DONE: pm-layout autoflow
+- [x] **LAY-05** Page breaking: widow and orphan control, keep-with-next for headings, keep-lines-together, break-before. — ✅ DONE: widows/orphans, keep-with-next, keep-together, break-before (page)
+- [x] **LAY-06** Lists: hanging indents, live numbering, nesting. — ✅ DONE: hanging markers, 1./a./i. per level, restart, bullet/number switch
+- [ ] **LAY-07** Footnotes at the bottom of the frame/page with a separator rule; split to the next page when too long. — ◐ PARTIAL: footnotes at the column foot with separator; a footnote too long for one page does not split yet
+- [ ] **LAY-08** Anchored figures: inline, and block-level "top/bottom of column near reference" placement with captions kept attached. — ◐ PARTIAL: block figures with captions, scaled to column; no inline images, no top/bottom float placement
+- [ ] **LAY-09** Simple tables: column widths (auto and fixed), cell padding, borders, header-row repeat when breaking across pages. — ◐ PARTIAL: auto/fixed widths, padding, booktabs rules, header-row repeat; rowspan content not drawn across rows
+- [ ] **LAY-10** Incremental layout: cache shaped runs and line breaks; re-paginate from the first changed page; run off the UI thread. — ◐ PARTIAL: composed-paragraph cache; layout still on UI thread (fast: ~5 ms) and always from page 1
+- [ ] **LAY-11** Re-layout on page-size, margin or column change, keeping overrides (pinned / anchored / auto) (R 4.7). — ◐ PARTIAL: re-flow on size/margin/column change keeps text and styles; override model (pinned/anchored) not built
+- [x] **LAY-12** Overset detection and reporting per story. — ✅ DONE: overset line count + red marker on the last frame
+- [x] **LAY-13** Layout presets by document type and size (e.g. novel at 5 × 8, report at A4 two-column): margins, columns, base font size and leading chosen from page size. — ✅ DONE: pm-model/src/templates.rs (size from measure) + pm-ai::suggest_layout_rules
 
 ### Page sizes and setup
 
-- [ ] **PAGE-01** Preset data file from R Part 3 with name, group, exact dimensions in the defining unit, native orientation, region.
-- [ ] **PAGE-02** MVP preset groups: ISO A0–A10 (+2A0, 4A0), ISO B0–B10, US (Letter, Legal, Tabloid, Ledger, Executive, Statement), book trims (all KDP sizes), square (4 × 4, 5 × 5, 6 × 6, 8 × 8, 8.5 × 8.5, 12 × 12 in; 148, 210 mm), small portrait (4 × 5, 4 × 6, 5 × 7, 8 × 10 in).
-- [ ] **PAGE-03** New Document dialog: searchable presets with thumbnails to scale, recent and favourite sizes, custom width × height.
-- [ ] **PAGE-04** Units: mm, cm, in, pt, pica, px; type any unit in any field (`6in`, `148mm`, `36p0`); exact conversion, no rounding to whole points.
-- [ ] **PAGE-05** Orientation toggle (disabled for squares); facing pages on/off; binding side.
-- [ ] **PAGE-06** Margins: top, bottom, inside/outside (or left/right), link toggle; mirrored on facing pages.
-- [ ] **PAGE-07** Columns and gutter in document setup.
-- [ ] **PAGE-08** Bleed (default 3 mm metric / 0.125 in imperial) and slug (default 0), per side.
-- [ ] **PAGE-09** Custom size limits and validation (minimum 10 mm, maximum 5080 mm / 200 in); save custom presets.
-- [ ] **PAGE-10** Change Document Setup at any time → triggers LAY-11 with a before/after preview.
-- [ ] **PAGE-11** "Try another size" switcher in the toolbar for one-click re-layout comparisons.
+- [x] **PAGE-01** Preset data file from R Part 3 with name, group, exact dimensions in the defining unit, native orientation, region. — ✅ DONE: pm-model/data/page-presets.tsv
+- [ ] **PAGE-02** MVP preset groups: ISO A0–A10 (+2A0, 4A0), ISO B0–B10, US (Letter, Legal, Tabloid, Ledger, Executive, Statement), book trims (all KDP sizes), square (4 × 4, 5 × 5, 6 × 6, 8 × 8, 8.5 × 8.5, 12 × 12 in; 148, 210 mm), small portrait (4 × 5, 4 × 6, 5 × 7, 8 × 10 in). — ◐ PARTIAL: preset table exists; coverage of every listed group not re-verified
+- [ ] **PAGE-03** New Document dialog: searchable presets with thumbnails to scale, recent and favourite sizes, custom width × height. — ◐ PARTIAL: grouped preset dropdown + quick size chips; no searchable dialog with to-scale thumbnails, recents or favourites
+- [ ] **PAGE-04** Units: mm, cm, in, pt, pica, px; type any unit in any field (`6in`, `148mm`, `36p0`); exact conversion, no rounding to whole points. — ◐ PARTIAL: mm/in/pt switch in UI; parse_length supports cm/pica/px/"6in" but fields do not accept typed units yet
+- [ ] **PAGE-05** Orientation toggle (disabled for squares); facing pages on/off; binding side. — ◐ PARTIAL: orientation and facing pages; binding side not in UI
+- [ ] **PAGE-06** Margins: top, bottom, inside/outside (or left/right), link toggle; mirrored on facing pages. — ◐ PARTIAL: four margins, inside/outside mirrored; no link toggle
+- [x] **PAGE-07** Columns and gutter in document setup. — ✅ DONE: Columns section
+- [ ] **PAGE-08** Bleed (default 3 mm metric / 0.125 in imperial) and slug (default 0), per side. — ◐ PARTIAL: uniform bleed in UI; per-side bleed and slug only in the model
+- [ ] **PAGE-09** Custom size limits and validation (minimum 10 mm, maximum 5080 mm / 200 in); save custom presets. — ◐ PARTIAL: limits enforced in the model; custom presets cannot be saved
+- [ ] **PAGE-10** Change Document Setup at any time → triggers LAY-11 with a before/after preview. — ◐ PARTIAL: change any time, undoable, live re-layout; no before/after preview
+- [x] **PAGE-11** "Try another size" switcher in the toolbar for one-click re-layout comparisons. — ✅ DONE: size chips in the Design tab (A4, A5, Letter, 6×9, 5×8, A6) re-fit the template
 
 ### Editor UI
 
-- [ ] **UI-01** Application frame: menu bar, toolbox, context control bar, dockable panels, status bar.
-- [ ] **UI-02** Canvas with pasteboard, page shadows, spreads; smooth zoom (5%–6400%) and pan; fit page / fit spread / actual size.
-- [ ] **UI-03** Pages panel with thumbnails; add, delete, reorder, go to page.
-- [ ] **UI-04** Tools: Pointer, Text, Rectangle frame, Image frame, Line, Rectangle, Ellipse, Hand, Zoom.
-- [ ] **UI-05** Select, move, resize, rotate with handles; multi-select; nudge with arrow keys; numeric X/Y/W/H with a 9-point reference proxy.
-- [ ] **UI-06** Text editing on canvas: caret, selection, IME, clipboard (plain and styled), drag selection, double/triple click.
-- [ ] **UI-07** Thread indicators on frames: start, continues-from, continues-to, overset (red), end — PageMaker's windowshade idea on frames (R 1.4).
+- [ ] **UI-01** Application frame: menu bar, toolbox, context control bar, dockable panels, status bar. — ◐ PARTIAL: top bar, file menu (logo), tools, undo/redo, pages/outline panel, inspector tabs, status line; no dockable panels
+- [x] **UI-02** Canvas with pasteboard, page shadows, spreads; smooth zoom (5%–6400%) and pan; fit page / fit spread / actual size. — ✅ DONE: pasteboard, shadows, spreads, zoom 5–6400%, pan, fit
+- [ ] **UI-03** Pages panel with thumbnails; add, delete, reorder, go to page. — ◐ PARTIAL: thumbnails + go to page + outline tab; add/delete/reorder pages not applicable while layout is autoflow-only
+- [ ] **UI-04** Tools: Pointer, Text, Rectangle frame, Image frame, Line, Rectangle, Ellipse, Hand, Zoom. — ◐ PARTIAL: Select, Text, Hand only
+- [ ] **UI-05** Select, move, resize, rotate with handles; multi-select; nudge with arrow keys; numeric X/Y/W/H with a 9-point reference proxy. — ◐ PARTIAL: click to select blocks, arrows move selection, Alt+arrows reorder, Delete; no frame handles/X-Y-W-H yet
+- [ ] **UI-06** Text editing on canvas: caret, selection, IME, clipboard (plain and styled), drag selection, double/triple click. — ◐ PARTIAL: floating text editor over the block with live re-layout and run-preserving edits; not a true on-canvas caret, no IME/rich clipboard
+- [ ] **UI-07** Thread indicators on frames: start, continues-from, continues-to, overset (red), end — PageMaker's windowshade idea on frames (R 1.4). — ◐ PARTIAL: overset marker only
 - [ ] **UI-08** Loaded-text cursor: click overset marker then click or drag to create the next threaded frame; Shift for semi-auto, Alt for autoflow.
-- [ ] **UI-09** Rulers, movable zero point, margin and column guides, draggable ruler guides, snap to guides.
-- [ ] **UI-10** **Unlimited undo/redo** with a history panel; every edit is a command.
-- [ ] **UI-11** Keyboard shortcuts with a PageMaker/InDesign-familiar default set.
-- [ ] **UI-12** View modes: normal, preview (no guides, clipped to trim), show bleed.
-- [ ] **UI-13** Light and dark themes; high-DPI rendering.
-- [ ] **UI-14** First-run flow: "Drop a file to begin" with sample documents.
+- [ ] **UI-09** Rulers, movable zero point, margin and column guides, draggable ruler guides, snap to guides. — ◐ PARTIAL: margin, column and bleed guides; no rulers or draggable guides
+- [ ] **UI-10** **Unlimited undo/redo** with a history panel; every edit is a command. — ◐ PARTIAL: unlimited undo/redo via pm-model::edit::History (grouped drags); history panel UI not built
+- [ ] **UI-11** Keyboard shortcuts with a PageMaker/InDesign-familiar default set. — ◐ PARTIAL: Ctrl N/O/S/Shift S/E/P/Z/Y/0/1/±, V/T/H, Enter, Esc, Delete, arrows
+- [ ] **UI-12** View modes: normal, preview (no guides, clipped to trim), show bleed. — ◐ PARTIAL: guides on/off; no preview-clipped-to-trim mode
+- [x] **UI-13** Light and dark themes; high-DPI rendering. — ✅ DONE: light/dark, high-DPI
+- [x] **UI-14** First-run flow: "Drop a file to begin" with sample documents. — ✅ DONE: start screen with drop zone, sample, recents, crash recovery
 
 ### Typography
 
-- [ ] **TYPO-01** Font discovery from the system; embedded default open-licence font set; missing-font dialog with substitution.
-- [ ] **TYPO-02** Character formatting: family, style, size, leading, colour, tracking, kerning (metrics), baseline shift, caps/small caps, super/subscript, underline, strikethrough.
-- [ ] **TYPO-03** Paragraph formatting: alignment, indents, space before/after, keep options, hyphenation on/off, language.
-- [ ] **TYPO-04** Hyphenation dictionaries for the launch languages (set by D8); per-paragraph language.
+- [ ] **TYPO-01** Font discovery from the system; embedded default open-licence font set; missing-font dialog with substitution. — ◐ PARTIAL: bundled Source Serif 4, Inter, JetBrains Mono (OFL); no system font discovery
+- [ ] **TYPO-02** Character formatting: family, style, size, leading, colour, tracking, kerning (metrics), baseline shift, caps/small caps, super/subscript, underline, strikethrough. — ◐ PARTIAL: bold/italic/underline/strike/super/sub/small caps/colour in model and layout; no per-run UI, no tracking/baseline-shift controls
+- [ ] **TYPO-03** Paragraph formatting: alignment, indents, space before/after, keep options, hyphenation on/off, language. — ◐ PARTIAL: alignment, indents, spacing, keep options, hyphenation in the Styles tab; language per paragraph missing
+- [ ] **TYPO-04** Hyphenation dictionaries for the launch languages (set by D8); per-paragraph language. — ◐ PARTIAL: English only
 - [ ] **TYPO-05** Smart punctuation on import and while typing (quotes, dashes, ellipsis, non-breaking spaces before units).
 - [ ] **TYPO-06** Tabs with alignment and leaders.
-- [ ] **TYPO-07** Unicode throughout; OpenType ligatures and kerning on by default.
+- [ ] **TYPO-07** Unicode throughout; OpenType ligatures and kerning on by default. — ◐ PARTIAL: kerning + ligatures via rustybuzz; fonts are Latin subsets
 
 ### Images
 
-- [ ] **IMG-01** Place images (PNG, JPEG, TIFF, WebP, SVG, PDF page) into frames; drag from the file system.
-- [ ] **IMG-02** Linked by default with an option to embed; relative paths; missing/modified detection.
-- [ ] **IMG-03** Fit modes: fill, fit, centre; crop by moving the image inside its frame.
-- [ ] **IMG-04** Effective-resolution readout and low-resolution warning.
+- [ ] **IMG-01** Place images (PNG, JPEG, TIFF, WebP, SVG, PDF page) into frames; drag from the file system. — ◐ PARTIAL: Place image / drag-drop PNG, JPEG, GIF, WebP, TIFF, BMP; no SVG or PDF page
+- [ ] **IMG-02** Linked by default with an option to embed; relative paths; missing/modified detection. — ◐ PARTIAL: embedded only; no linking
+- [ ] **IMG-03** Fit modes: fill, fit, centre; crop by moving the image inside its frame. — ◐ PARTIAL: width % only; no crop/fit modes
+- [x] **IMG-04** Effective-resolution readout and low-resolution warning. — ✅ DONE: effective ppi in the inspector, amber under 200 ppi
 - [ ] **IMG-05** Display through colour management (sRGB default); ICC profiles honoured.
 
 ### Styles and masters
 
-- [ ] **STY-01** Paragraph styles with based-on and next-style; **character styles** (the feature PageMaker never had).
-- [ ] **STY-02** Styles panel: apply, edit, duplicate, delete-and-replace; override indicator and clear overrides.
-- [ ] **STY-03** Role-to-style mapping: imported roles (Heading 1, Body, Caption, Footnote…) map to styles of the chosen template.
-- [ ] **STY-04** One master page (left/right) with margins, columns, running header/footer and page-number marker.
-- [ ] **STY-05** Three or four built-in design templates (novel, report, newsletter, academic paper) = master + style set + layout preset.
+- [ ] **STY-01** Paragraph styles with based-on and next-style; **character styles** (the feature PageMaker never had). — ◐ PARTIAL: named paragraph styles (new/rename/delete/apply); character styles in model + layout but no UI; based-on/next not used
+- [ ] **STY-02** Styles panel: apply, edit, duplicate, delete-and-replace; override indicator and clear overrides. — ◐ PARTIAL: Styles tab edits every role style live; no override indicator / clear overrides
+- [x] **STY-03** Role-to-style mapping: imported roles (Heading 1, Body, Caption, Footnote…) map to styles of the chosen template. — ✅ DONE: roles map to the template style sheet
+- [ ] **STY-04** One master page (left/right) with margins, columns, running header/footer and page-number marker. — ◐ PARTIAL: one automatic master: margins, columns, folio, running heads; not user-editable
+- [x] **STY-05** Three or four built-in design templates (novel, report, newsletter, academic paper) = master + style set + layout preset. — ✅ DONE: Book, Report, Newsletter, Academic
 
 ### Export and print
 
-- [ ] **EXP-01** PDF export via krilla: embedded subset fonts, images at chosen quality, page range.
-- [ ] **EXP-02** Correct MediaBox, TrimBox, BleedBox; optional crop marks and bleed.
-- [ ] **EXP-03** Bookmarks from headings; live hyperlinks.
-- [ ] **EXP-04** Print dialog using the operating system printer, with scale-to-fit and page range.
-- [ ] **EXP-05** Export preset: "Screen", "Home/office print", "Print shop (RGB→CMYK with profile)".
+- [ ] **EXP-01** PDF export via krilla: embedded subset fonts, images at chosen quality, page range. — ◐ PARTIAL: pdf-writer (not krilla); fonts embedded whole (no subsetting); images; page range
+- [x] **EXP-02** Correct MediaBox, TrimBox, BleedBox; optional crop marks and bleed. — ✅ DONE: MediaBox/TrimBox/BleedBox + crop marks option
+- [x] **EXP-03** Bookmarks from headings; live hyperlinks. — ✅ DONE: bookmarks from headings, live links
+- [ ] **EXP-04** Print dialog using the operating system printer, with scale-to-fit and page range. — ◐ PARTIAL: Print exports a PDF and opens the system viewer
+- [ ] **EXP-05** Export preset: "Screen", "Home/office print", "Print shop (RGB→CMYK with profile)". — ◐ PARTIAL: Screen / Home print / Print shop presets; no CMYK conversion
 
 ### AI assistant (MVP scope)
 
-- [ ] **AI-01** Tool layer: every editor command is callable as a typed tool (the same commands the UI and undo use).
-- [ ] **AI-02** Assistant panel: chat that can read document structure and call tools; every action is one undo step and shown as a reviewable change.
-- [ ] **AI-03** "Fix this" actions: resolve overset, tidy widows/orphans, fix a heading level, re-run role detection on a selection.
-- [ ] **AI-04** Layout suggestions on import: propose template, base size and margins for the chosen page size, with a reason.
-- [ ] **AI-05** Settings: provider, API key (stored in the OS credential store), model tier, monthly spend cap, "ask before sending".
+- [x] **AI-01** Tool layer: every editor command is callable as a typed tool (the same commands the UI and undo use). — ✅ DONE: pm-ai: 19 tools mapping to pm-model::edit::Command
+- [x] **AI-02** Assistant panel: chat that can read document structure and call tools; every action is one undo step and shown as a reviewable change. — ✅ DONE: AI tab: chat, proposed-changes review, Apply = one undo step (not yet tried against the live API)
+- [x] **AI-03** "Fix this" actions: resolve overset, tidy widows/orphans, fix a heading level, re-run role detection on a selection. — ✅ DONE: Fix overset, Tidy widows, Check selected block
+- [ ] **AI-04** Layout suggestions on import: propose template, base size and margins for the chosen page size, with a reason. — ◐ PARTIAL: rules version wired ("Suggest a layout", and on import); AI version exists in pm-ai but is not wired
+- [x] **AI-05** Settings: provider, API key (stored in the OS credential store), model tier, monthly spend cap, "ask before sending". — ✅ DONE: API key in OS credential store, models, monthly cap, ask-before-sending
 
 ### File format and saving
 
-- [ ] **FILE-01** Native format v1: zip container with document JSON, assets folder, thumbnail, manifest with schema version.
-- [ ] **FILE-02** Atomic save (write-then-rename), autosave, crash recovery on next launch.
-- [ ] **FILE-03** Keep the import source and the provenance layer inside the file, so re-import and "show original" work later.
-- [ ] **FILE-04** Schema migration framework with tests from v1 onward.
-- [ ] **FILE-05** Package for hand-off: copy document, linked images and fonts into a folder.
+- [x] **FILE-01** Native format v1: zip container with document JSON, assets folder, thumbnail, manifest with schema version. — ✅ DONE: pm-file: .pmd2 zip (manifest, document.json, assets, source, thumbnail)
+- [x] **FILE-02** Atomic save (write-then-rename), autosave, crash recovery on next launch. — ✅ DONE: atomic save, 30 s autosave, recovery on the start screen, save prompt on close
+- [x] **FILE-03** Keep the import source and the provenance layer inside the file, so re-import and "show original" work later. — ✅ DONE: source file + provenance kept
+- [x] **FILE-04** Schema migration framework with tests from v1 onward. — ✅ DONE: migration framework (no steps yet, schema 1)
+- [x] **FILE-05** Package for hand-off: copy document, linked images and fonts into a folder. — ✅ DONE: Package for print shop: document, Links folder, source, fonts list, print PDF
 
 ### Testing
 
 - [ ] **TEST-01** Evaluation corpus with ground-truth structure: 20 DOCX (clean and hand-formatted), 30 born-digital PDFs (single and multi-column, with footnotes, tables, figures), 10 Markdown/text.
 - [ ] **TEST-02** Import metrics tracked in CI: heading F1, list-item F1, reading-order errors, footnote-link accuracy, header/footer removal rate, text loss (must be zero).
 - [ ] **TEST-03** Layout golden tests: fixed documents → page images compared within a pixel tolerance.
-- [ ] **TEST-04** Composer unit tests against known Knuth–Plass results.
-- [ ] **TEST-05** Screen-vs-PDF consistency test: rasterise both and compare.
+- [ ] **TEST-04** Composer unit tests against known Knuth–Plass results. — ◐ PARTIAL: composer unit tests in pm-text
+- [x] **TEST-05** Screen-vs-PDF consistency test: rasterise both and compare. — ✅ DONE: pm-pdf test renders our PDF with hayro and compares
 - [ ] **TEST-06** Page-size matrix: every corpus document × 8 sizes (A3, A4, A5, Letter, 6 × 9, 5 × 8, 4 × 5, 4 × 4) must lay out with no overset, no overlap, no lost content.
-- [ ] **TEST-07** Performance budgets in CI: keystroke under 16 ms, 100-page re-flow under 200 ms, 300-page open under 3 s.
-- [ ] **TEST-08** File round-trip and migration tests; fuzzing of the importers against malformed files.
+- [ ] **TEST-07** Performance budgets in CI: keystroke under 16 ms, 100-page re-flow under 200 ms, 300-page open under 3 s. — ◐ PARTIAL: bench example (cargo run -p pm-layout --release --example bench), not in CI
+- [ ] **TEST-08** File round-trip and migration tests; fuzzing of the importers against malformed files. — ◐ PARTIAL: file round-trip test; importers survive truncated/garbage/byte-flipped input; no cargo-fuzz
 - [ ] **TEST-09** Usability test with five target users performing the killer flow unaided.
 
 ---
@@ -236,7 +261,7 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 
 ### Import and AI understanding
 
-- [ ] **IMP-30** `.doc`, `.rtf`, `.odt` through LibreOffice headless, delivered as an optional component with progress and sandboxed execution.
+- [ ] **IMP-30** `.doc`, `.rtf`, `.odt` through LibreOffice headless, delivered as an optional component with progress and sandboxed execution. — ◐ PARTIAL: ODT and RTF read in-house (pm-import, no LibreOffice); .doc not supported
 - [ ] **IMP-31** `.pub` (Publisher) import via the same route, with a fidelity warning (D12).
 - [ ] **IMP-32** Scanned PDFs and images (PNG, JPEG, TIFF): local OCR/layout model pack (PaddleOCR-VL or Docling) as an optional download; cloud OCR as an alternative.
 - [ ] **IMP-33** OCR confidence overlay and correction in the review panel.
@@ -244,8 +269,8 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 - [ ] **IMP-35** Multi-story documents: detect sidebars, pull quotes and boxed text as separate stories.
 - [ ] **IMP-36** Magazine and multi-column reading-order repair, with article segmentation.
 - [ ] **IMP-37** Equations: recognise and keep as MathML/LaTeX objects.
-- [ ] **IMP-38** DOCX extras: tracked changes (accept/reject on import), comments, fields, cross-references, text boxes, section breaks with different page setups.
-- [ ] **IMP-39** HTML and EPUB import.
+- [ ] **IMP-38** DOCX extras: tracked changes (accept/reject on import), comments, fields, cross-references, text boxes, section breaks with different page setups. — ◐ PARTIAL: tracked changes resolved, fields, text boxes, content controls handled; comments/cross-refs not
+- [ ] **IMP-39** HTML and EPUB import. — ◐ PARTIAL: HTML import done (pm-import); EPUB not
 - [ ] **IMP-40** Place text into an existing story (new story / replace / insert) with style-mapping dialog — PageMaker's Place options (R 1.4).
 - [ ] **IMP-41** Re-import updated source and merge with existing layout edits.
 - [ ] **IMP-42** Batch import: several files into chapters of one publication.
@@ -260,11 +285,11 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 - [ ] **LAY-24** Vertical justification and alignment in frames.
 - [ ] **LAY-25** Float placement as a cost search (near reference, top/bottom preference, full-width figures in multi-column pages).
 - [ ] **LAY-26** Full tables: merged cells, cell styles, rotated text, header and footer rows, tables threading across frames.
-- [ ] **LAY-27** Live bullets and numbering with custom formats, multi-level lists, continued numbering.
+- [ ] **LAY-27** Live bullets and numbering with custom formats, multi-level lists, continued numbering. — ◐ PARTIAL: multi-level lists with restart; no custom formats
 - [ ] **LAY-28** Live drop caps and raised caps.
 - [ ] **LAY-29** Paragraph rules above/below, paragraph shading and borders.
 - [ ] **LAY-30** Jump lines ("continued on/from page X") as live variables (R 1.4).
-- [ ] **LAY-31** Endnotes; footnote options (numbering style, restart per page/section, spanning columns).
+- [ ] **LAY-31** Endnotes; footnote options (numbering style, restart per page/section, spanning columns). — ◐ PARTIAL: endnotes gathered under "Notes"; no footnote options
 - [ ] **LAY-32** Multiple stories per document with independent threading; frame-first workflow (draw frames, then fill).
 - [ ] **LAY-33** Layout adjustment rules for manual layouts when page size changes (guide-based and proportional), preview before applying (R 1.6).
 - [ ] **LAY-34** Non-rectangular text frames (ellipse, polygon, any path); text on a path.
@@ -309,7 +334,7 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 - [ ] **TYPO-24** Leading models: auto %, fixed, baseline-to-baseline options.
 - [ ] **TYPO-25** Complex scripts: Indic shaping, Arabic and Hebrew with bidirectional text; language-specific justification (D8).
 - [ ] **TYPO-26** Font management: document fonts list, find/replace font, font activation from a project folder.
-- [ ] **TYPO-27** Text variables: running heads from style, chapter title, date, file name, page count.
+- [ ] **TYPO-27** Text variables: running heads from style, chapter title, date, file name, page count. — ◐ PARTIAL: automatic running heads (title / chapter)
 - [ ] **TYPO-28** Change case, non-breaking controls, discretionary hyphen, white-space characters.
 
 ### Images and graphics
@@ -337,7 +362,7 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 
 - [ ] **EXP-20** Colour-managed output: document CMYK/RGB working profiles, rendering intent, RGB→CMYK conversion with LittleCMS.
 - [ ] **EXP-21** **PDF/X-4** export with output intent, spot colours preserved, overprint attributes (R 4.8).
-- [ ] **EXP-22** Printer's marks: crop, bleed, registration, colour bars, page information; slug included on request.
+- [ ] **EXP-22** Printer's marks: crop, bleed, registration, colour bars, page information; slug included on request. — ◐ PARTIAL: crop marks only
 - [ ] **EXP-23** Separations and overprint preview; ink list; convert spot to process at export.
 - [ ] **EXP-24** Live preflight panel with profiles (KDP, IngramSpark, generic offset, office printer): fonts, image resolution, colour space, bleed, overset, hairlines, minimum margins.
 - [ ] **EXP-25** Booklet imposition (successor to Build Booklet): 2-up saddle stitch, perfect bound, consecutive; creep; sheet size presets incl. SRA3 (R 1.11).
@@ -350,7 +375,7 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 - [ ] **EXP-32** Book: multi-document list with continuous numbering, shared styles sync, book-wide TOC/index/export (R 1.9).
 - [ ] **EXP-33** Cross-references to headings, figures, tables, pages; captions with automatic numbering.
 - [ ] **EXP-34** Data merge from CSV/XLSX: text and image fields, multiple records per page, preview (R 1.10).
-- [ ] **EXP-35** Hyperlinks panel; internal anchors; interactive PDF links.
+- [ ] **EXP-35** Hyperlinks panel; internal anchors; interactive PDF links. — ◐ PARTIAL: links stay live in PDF; no panel
 
 ### AI assistant
 

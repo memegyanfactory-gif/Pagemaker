@@ -1,48 +1,133 @@
-//! Application state and chrome: top bar, pages panel, inspector.
+//! Application state and actions. Every document change goes through a
+//! `pm_model::edit::Command` so undo, the AI assistant and the UI share one path.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use eframe::egui::{
-    self, vec2, Align, Align2, Color32, CornerRadius, DragValue, Frame, Layout, Margin, RichText,
-    Sense, Stroke, StrokeKind, Ui, Vec2,
-};
+use eframe::egui::{self, Frame, Margin, Stroke, Ui};
+use pm_ai::{AiConfig, AssistantTurn, Conversation, LayoutFacts, LineIssue, SemanticResult, Spend};
+use pm_file::{Package, Source};
 use pm_layout::{layout, FlowOptions, Fonts, LayoutCache, LayoutResult};
-use pm_model::doc::{Document, StyleSheet};
-use pm_model::page::{builtin_presets, Insets, Orientation, PageSetup, PageSize, Preset};
-use pm_model::units::{Pt, Unit};
-use pm_text::font::{load_bundled_serif, FontBook};
+use pm_model::doc::{Block, BlockId, Document, Role, Run, StyleSheet};
+use pm_model::edit::{replace_text, Command, History};
+use pm_model::import::{ImportReport, Imported, SourceKind};
+use pm_model::page::{builtin_presets, PageSetup, Preset};
+use pm_model::templates;
+use pm_model::units::Unit;
+use pm_text::font::{load_bundled, FontBook};
 
-use crate::canvas::{Canvas, Tool};
+use crate::canvas::{Canvas, Overlay, Tool};
+use crate::settings::{self, Settings};
 use crate::theme::{self, Palette};
 
 const SAMPLE: &str = include_str!("../../../assets/samples/welcome.md");
 
+/// In-place text editing state.
+pub struct TextEdit {
+    pub block: BlockId,
+    pub buffer: String,
+    pub group: String,
+}
+
+/// Work running off the UI thread.
+pub enum JobResult {
+    Imported {
+        result: Result<Imported, String>,
+        path: PathBuf,
+        bytes: Arc<Vec<u8>>,
+    },
+    Semantic {
+        result: Result<SemanticResult, String>,
+        spend: Spend,
+    },
+    Assistant {
+        result: Result<AssistantTurn, String>,
+        conversation: Conversation,
+        spend: Spend,
+    },
+}
+
+pub struct Job {
+    pub label: String,
+    pub rx: Receiver<JobResult>,
+    pub progress: Arc<Mutex<String>>,
+    pub cancel: Arc<AtomicBool>,
+    pub started: Instant,
+}
+
+/// PDF export dialog state (EXP-05 presets).
+#[derive(Clone)]
+pub struct ExportDialog {
+    pub preset: usize,
+    pub crop_marks: bool,
+    pub bleed: bool,
+    pub all_pages: bool,
+    pub from: usize,
+    pub to: usize,
+}
+
 pub struct App {
-    book: FontBook,
-    fonts: Fonts,
-    doc: Document,
-    source: String,
-    title: String,
-    cache: LayoutCache,
-    layout: LayoutResult,
-    generation: u64,
-    layout_ms: f64,
-    presets: Vec<Preset>,
-    preset: Option<usize>,
-    unit: Unit,
-    body_size: f64,
-    canvas: Canvas,
-    dark: bool,
-    status: Option<(String, Instant)>,
-    /// Set after the first frame has asked the OS to show and focus the window.
+    pub(crate) book: FontBook,
+    pub(crate) fonts: Fonts,
+    pub(crate) doc: Document,
+    pub(crate) history: History,
+    pub(crate) cache: LayoutCache,
+    pub(crate) layout: LayoutResult,
+    pub(crate) generation: u64,
+    pub(crate) layout_ms: f64,
+    pub(crate) presets: Vec<Preset>,
+    pub(crate) unit: Unit,
+    pub(crate) canvas: Canvas,
+    pub(crate) dark: bool,
+    pub(crate) status: Option<(String, Instant)>,
     shown: bool,
+
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) dirty: bool,
+    pub(crate) source: Option<Source>,
+
+    pub(crate) selected: Option<BlockId>,
+    pub(crate) editing: Option<TextEdit>,
+    pub(crate) flagged: Vec<BlockId>,
+    pub(crate) review_notes: Vec<String>,
+    pub(crate) report: Option<ImportReport>,
+
+    pub(crate) left_tab: usize,
+    pub(crate) right_tab: usize,
+    pub(crate) style_target: usize,
+
+    pub(crate) settings: Settings,
+    pub(crate) ai: AiConfig,
+    pub(crate) spend: Spend,
+    pub(crate) conversation: Conversation,
+    pub(crate) chat_input: String,
+    pub(crate) proposal: Option<AssistantTurn>,
+    pub(crate) key_input: String,
+    pub(crate) job: Option<Job>,
+
+    pub(crate) show_start: bool,
+    pub(crate) recover: Vec<PathBuf>,
+    last_autosave: Instant,
+    autosave_path: PathBuf,
+    pub(crate) confirm_close: bool,
+    allow_close: bool,
+    pub(crate) export_dialog: Option<ExportDialog>,
+}
+
+fn spend_path() -> PathBuf {
+    settings::data_dir().join("ai-spend.json")
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> App {
         theme::install_fonts(&cc.egui_ctx);
-        let dark = cc.egui_ctx.global_style().visuals.dark_mode;
+        let settings = Settings::load();
+        let dark = settings
+            .dark
+            .unwrap_or_else(|| cc.egui_ctx.global_style().visuals.dark_mode);
         theme::apply(
             &cc.egui_ctx,
             if dark { &theme::DARK } else { &theme::LIGHT },
@@ -50,45 +135,67 @@ impl App {
         );
 
         let mut book = FontBook::default();
-        let fonts = Fonts {
-            text: load_bundled_serif(&mut book).expect("bundled fonts"),
-        };
+        let fonts = load_bundled(&mut book).expect("bundled fonts");
         let presets = builtin_presets();
-        let preset = presets.iter().position(|p| p.name == "A5");
-        let mut setup = PageSetup::for_preset(&presets[preset.unwrap_or(0)]);
-        setup.facing_pages = true;
-        setup.margins = Insets {
-            top: Pt::from_mm(18.0),
-            bottom: Pt::from_mm(20.0),
-            left: Pt::from_mm(20.0),
-            right: Pt::from_mm(15.0),
-        };
-        let body_size = 10.5;
-        let doc = Document::from_simple_markdown(setup, StyleSheet::book(Pt(body_size)), SAMPLE);
+        let mut ai = AiConfig::default().with_stored_key();
+        ai.ask_before_sending = settings.ask_before_sending;
+        ai.monthly_cap_usd = settings.monthly_cap_usd;
+        let mut canvas = Canvas::default();
+        canvas.show_guides = settings.show_guides;
+        let recover = pm_file::recoverable();
+        let autosave_path = pm_file::autosave_dir().join(format!(
+            "session-{}.{}",
+            std::process::id(),
+            pm_file::EXTENSION
+        ));
+
         let mut app = App {
             book,
             fonts,
-            doc,
-            source: SAMPLE.to_string(),
-            title: "The Art of the Page".into(),
+            doc: sample_document(&presets),
+            history: History::default(),
             cache: LayoutCache::default(),
             layout: LayoutResult::default(),
             generation: 0,
             layout_ms: 0.0,
             presets,
-            preset,
             unit: Unit::Mm,
-            body_size,
-            canvas: Canvas::default(),
+            canvas,
             dark,
             status: None,
             shown: false,
+            path: None,
+            dirty: false,
+            source: None,
+            selected: None,
+            editing: None,
+            flagged: Vec::new(),
+            review_notes: Vec::new(),
+            report: None,
+            left_tab: 0,
+            right_tab: 0,
+            style_target: 0,
+            settings,
+            ai,
+            spend: Spend::load(&spend_path()),
+            conversation: Conversation::new(),
+            chat_input: String::new(),
+            proposal: None,
+            key_input: String::new(),
+            job: None,
+            show_start: true,
+            recover,
+            last_autosave: Instant::now(),
+            autosave_path,
+            confirm_close: false,
+            allow_close: false,
+            export_dialog: None,
         };
         app.relayout();
         app
     }
 
-    fn palette(&self) -> &'static Palette {
+    pub(crate) fn palette(&self) -> &'static Palette {
         if self.dark {
             &theme::DARK
         } else {
@@ -96,7 +203,19 @@ impl App {
         }
     }
 
-    fn relayout(&mut self) {
+    pub(crate) fn title(&self) -> String {
+        if !self.doc.meta.title.trim().is_empty() {
+            self.doc.meta.title.clone()
+        } else if let Some(p) = &self.path {
+            p.file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            "Untitled".into()
+        }
+    }
+
+    pub(crate) fn relayout(&mut self) {
         let t = Instant::now();
         self.layout = layout(
             &self.doc,
@@ -112,575 +231,1138 @@ impl App {
             .canvas
             .current_page
             .min(self.layout.pages.len().saturating_sub(1));
+        if let Some(sel) = self.selected {
+            if self.doc.block(sel).is_none() {
+                self.selected = None;
+            }
+        }
     }
 
-    fn rebuild_document(&mut self) {
-        let setup = self.doc.setup.clone();
-        self.doc = Document::from_simple_markdown(
-            setup,
-            StyleSheet::book(Pt(self.body_size)),
-            &self.source,
-        );
-        self.relayout();
-    }
-
-    fn notify(&mut self, msg: impl Into<String>) {
+    pub(crate) fn notify(&mut self, msg: impl Into<String>) {
         self.status = Some((msg.into(), Instant::now()));
     }
 
-    fn import(&mut self) {
+    // ---- editing ----------------------------------------------------------
+
+    /// Apply a command as one undo step.
+    pub(crate) fn apply(&mut self, label: &str, cmd: Command) {
+        match self.history.apply(&mut self.doc, label, cmd) {
+            Ok(()) => {
+                self.dirty = true;
+                self.relayout();
+            }
+            Err(e) => self.notify(format!("{label} failed: {e}")),
+        }
+    }
+
+    /// Apply a command, merged with the previous step of the same group.
+    pub(crate) fn apply_grouped(&mut self, label: &str, group: &str, cmd: Command) {
+        match self.history.apply_grouped(&mut self.doc, label, group, cmd) {
+            Ok(()) => {
+                self.dirty = true;
+                self.relayout();
+            }
+            Err(e) => self.notify(format!("{label} failed: {e}")),
+        }
+    }
+
+    pub(crate) fn set_setup(&mut self, label: &str, group: &str, setup: PageSetup) {
+        if setup != self.doc.setup {
+            self.apply_grouped(label, group, Command::SetSetup(Box::new(setup)));
+        }
+    }
+
+    pub(crate) fn set_styles(&mut self, label: &str, group: &str, styles: StyleSheet) {
+        if styles != self.doc.styles {
+            self.apply_grouped(label, group, Command::SetStyles(Box::new(styles)));
+        }
+    }
+
+    pub(crate) fn undo(&mut self) {
+        self.finish_edit();
+        if let Some(l) = self.history.undo(&mut self.doc) {
+            self.dirty = true;
+            self.relayout();
+            self.notify(format!("Undo {l}"));
+        }
+    }
+
+    pub(crate) fn redo(&mut self) {
+        self.finish_edit();
+        if let Some(l) = self.history.redo(&mut self.doc) {
+            self.dirty = true;
+            self.relayout();
+            self.notify(format!("Redo {l}"));
+        }
+    }
+
+    pub(crate) fn select(&mut self, b: Option<BlockId>) {
+        if self.editing.as_ref().map(|e| e.block) != b {
+            self.finish_edit();
+        }
+        self.selected = b;
+        self.history.close_group();
+    }
+
+    pub(crate) fn start_edit(&mut self, block: BlockId) {
+        let Some(b) = self.doc.block(block) else {
+            return;
+        };
+        if matches!(b.role, Role::Table | Role::PageBreak) {
+            return;
+        }
+        let text = b.text();
+        self.finish_edit();
+        self.selected = Some(block);
+        self.editing = Some(TextEdit {
+            block,
+            buffer: text,
+            group: format!("text-{}-{}", block.0, self.generation),
+        });
+    }
+
+    /// Push the edit buffer into the document (live, as one grouped undo step).
+    pub(crate) fn update_edit(&mut self) {
+        let Some(e) = &self.editing else {
+            return;
+        };
+        let Some(b) = self.doc.block(e.block) else {
+            self.editing = None;
+            return;
+        };
+        if b.text() == e.buffer {
+            return;
+        }
+        let runs = replace_text(&b.runs, &e.buffer);
+        let (id, group) = (e.block, e.group.clone());
+        self.apply_grouped("Edit text", &group, Command::SetRuns { block: id, runs });
+    }
+
+    /// Close the editor; text typed with Enter becomes separate paragraphs.
+    pub(crate) fn finish_edit(&mut self) {
+        let Some(e) = self.editing.take() else {
+            return;
+        };
+        self.history.close_group();
+        let Some(b) = self.doc.block(e.block).cloned() else {
+            return;
+        };
+        if b.role == Role::Code || b.role == Role::Figure || !b.text().contains('\n') {
+            return;
+        }
+        // Split at line breaks: the first part keeps the block (and its id).
+        let story = self
+            .doc
+            .stories
+            .iter()
+            .find(|s| s.blocks.iter().any(|x| x.id == b.id))
+            .map(|s| s.id);
+        let Some(story) = story else {
+            return;
+        };
+        let index = self
+            .doc
+            .stories
+            .iter()
+            .find(|s| s.id == story)
+            .map_or(0, |s| {
+                s.blocks.iter().position(|x| x.id == b.id).unwrap_or(0)
+            });
+        let parts: Vec<String> = b
+            .text()
+            .split('\n')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() < 2 {
+            return;
+        }
+        let mut cmds = vec![Command::SetRuns {
+            block: b.id,
+            runs: replace_text(&b.runs, &parts[0]),
+        }];
+        let next_role = if b.role.is_heading() {
+            Role::Paragraph
+        } else {
+            b.role
+        };
+        for (k, p) in parts[1..].iter().enumerate() {
+            let mut nb = Block::new(BlockId(0), next_role, vec![Run::plain(p.clone())]);
+            nb.style = b.style.clone();
+            cmds.push(Command::Insert {
+                story,
+                index: index + 1 + k,
+                block: Box::new(nb),
+            });
+        }
+        self.apply("Split paragraph", Command::Batch(cmds));
+    }
+
+    pub(crate) fn story_of(&self, id: BlockId) -> Option<(pm_model::doc::StoryId, usize)> {
+        self.doc
+            .stories
+            .iter()
+            .find_map(|s| s.blocks.iter().position(|b| b.id == id).map(|i| (s.id, i)))
+    }
+
+    pub(crate) fn delete_selected(&mut self) {
+        if let Some(id) = self.selected {
+            let next = self.story_of(id).and_then(|(s, i)| {
+                let st = self.doc.stories.iter().find(|x| x.id == s)?;
+                st.blocks
+                    .get(i + 1)
+                    .or(i.checked_sub(1).and_then(|j| st.blocks.get(j)))
+                    .map(|b| b.id)
+            });
+            self.editing = None;
+            self.apply("Delete", Command::Delete { block: id });
+            self.selected = next;
+        }
+    }
+
+    pub(crate) fn insert_after_selected(&mut self, role: Role, text: &str) {
+        let (story, index) = match self.selected.and_then(|id| self.story_of(id)) {
+            Some((s, i)) => (s, i + 1),
+            None => match self.doc.stories.first() {
+                Some(s) => (s.id, s.blocks.len()),
+                None => return,
+            },
+        };
+        let id = BlockId(self.doc.fresh());
+        let block = Block::new(id, role, vec![Run::plain(text)]);
+        self.apply(
+            "Insert",
+            Command::Insert {
+                story,
+                index,
+                block: Box::new(block),
+            },
+        );
+        self.start_edit(id);
+    }
+
+    // ---- files ------------------------------------------------------------
+
+    fn reset_with(&mut self, doc: Document, path: Option<PathBuf>, source: Option<Source>) {
+        self.doc = doc;
+        self.history.clear();
+        self.path = path;
+        self.source = source;
+        self.dirty = false;
+        self.selected = None;
+        self.editing = None;
+        self.flagged.clear();
+        self.review_notes.clear();
+        self.report = None;
+        self.proposal = None;
+        self.conversation.clear();
+        self.cache = LayoutCache::default();
+        self.canvas.images.clear();
+        self.show_start = false;
+        self.relayout();
+        self.canvas.fit_requested = true;
+    }
+
+    pub(crate) fn new_document(&mut self) {
+        if !self.confirm_discard() {
+            return;
+        }
+        let mut setup = self.doc.setup.clone();
+        setup.size = self.doc.setup.size;
+        let (setup, styles) = templates::apply(&self.doc.styles.template, &setup);
+        let mut d = Document::new(setup, styles);
+        let s = d.add_story();
+        d.push_block(s, Role::Heading(1), vec![Run::plain("Untitled")]);
+        d.push_block(s, Role::Paragraph, vec![Run::plain("Start typing here.")]);
+        self.reset_with(d, None, None);
+    }
+
+    pub(crate) fn load_sample(&mut self) {
+        if !self.confirm_discard() {
+            return;
+        }
+        let d = sample_document(&self.presets);
+        self.reset_with(d, None, None);
+    }
+
+    /// Ask before throwing away unsaved work (native dialog).
+    fn confirm_discard(&self) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        matches!(
+            rfd::MessageDialog::new()
+                .set_title("Unsaved changes")
+                .set_description("Discard the changes to the current document?")
+                .set_buttons(rfd::MessageButtons::OkCancel)
+                .show(),
+            rfd::MessageDialogResult::Ok
+        )
+    }
+
+    pub(crate) fn open_dialog(&mut self) {
         let Some(path) = rfd::FileDialog::new()
-            .add_filter("Text", &["md", "markdown", "txt"])
+            .add_filter(
+                "Documents",
+                &[
+                    pm_file::EXTENSION,
+                    "docx",
+                    "pdf",
+                    "md",
+                    "markdown",
+                    "txt",
+                    "odt",
+                    "rtf",
+                    "html",
+                    "htm",
+                    "png",
+                    "jpg",
+                    "jpeg",
+                ],
+            )
+            .add_filter("All files", &["*"])
             .pick_file()
         else {
             return;
         };
-        match std::fs::read(&path) {
-            Ok(bytes) => {
-                self.source = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
-                self.title = path
-                    .file_stem()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                self.rebuild_document();
-                self.canvas.fit_requested = true;
-                self.notify(format!("Imported {}", path.display()));
+        self.open_path(&path);
+    }
+
+    /// Open a native document, or import anything else.
+    pub(crate) fn open_path(&mut self, path: &Path) {
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(pm_file::EXTENSION))
+        {
+            if !self.confirm_discard() {
+                return;
             }
-            Err(e) => self.notify(format!("Could not open file: {e}")),
+            match pm_file::open(path) {
+                Ok(pkg) => {
+                    self.reset_with(pkg.doc, Some(path.to_path_buf()), pkg.source);
+                    self.settings.add_recent(path.to_path_buf());
+                    self.notify(format!("Opened {}", path.display()));
+                }
+                Err(e) => self.notify(format!("Could not open {}: {e}", path.display())),
+            }
+            return;
+        }
+        match std::fs::read(path) {
+            Ok(bytes) => self.import_bytes(bytes, path.to_path_buf()),
+            Err(e) => self.notify(format!("Could not read {}: {e}", path.display())),
         }
     }
 
-    fn export_pdf(&mut self) {
-        let name = format!(
-            "{}.pdf",
-            if self.title.is_empty() {
-                "Untitled"
-            } else {
-                &self.title
+    /// Import on a worker thread (the killer flow, step 1).
+    pub(crate) fn import_bytes(&mut self, bytes: Vec<u8>, path: PathBuf) {
+        if self.job.is_some() {
+            self.notify("Please wait for the current task to finish");
+            return;
+        }
+        if !self.confirm_discard() {
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "document".into());
+        let setup = self.doc.setup.clone();
+        let template = self.doc.styles.template.clone();
+        let (tx, rx) = channel();
+        let progress = Arc::new(Mutex::new(format!("Reading {name}")));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let bytes = Arc::new(bytes);
+        let b2 = bytes.clone();
+        let p2 = path.clone();
+        std::thread::spawn(move || {
+            let (_, styles) = templates::apply(&template, &setup);
+            let base = p2.parent().map(Path::to_path_buf);
+            let result = match pm_import::sniff(&b2, &name) {
+                Some(SourceKind::Pdf) => crate::pdf::import(&b2, &name, setup, styles),
+                _ => pm_import::import_with_base(&b2, &name, setup, styles, base.as_deref()),
             }
+            .map_err(|e| e.to_string());
+            let _ = tx.send(JobResult::Imported {
+                result,
+                path: p2,
+                bytes: b2,
+            });
+        });
+        let _ = bytes;
+        self.job = Some(Job {
+            label: format!(
+                "Importing {}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ),
+            rx,
+            progress,
+            cancel,
+            started: Instant::now(),
+        });
+        self.show_start = false;
+    }
+
+    fn finish_import(&mut self, imported: Imported, path: PathBuf, bytes: Arc<Vec<u8>>) {
+        let Imported {
+            mut doc, report, ..
+        } = imported;
+        // Lay it out at the current page size with a suggested template (AI-04 rules).
+        let s = pm_ai::suggest_layout_rules(&doc, doc.setup.size);
+        if let Ok(inv) = s.to_command(&doc).apply(&mut doc) {
+            let _ = inv;
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.reset_with(
+            doc,
+            None,
+            Some(Source {
+                name: name.clone(),
+                bytes,
+            }),
         );
-        let Some(path): Option<PathBuf> = rfd::FileDialog::new()
+        self.dirty = true;
+        self.flagged = report.flags.iter().map(|f| f.block).collect();
+        self.review_notes = report.warnings.clone();
+        let summary = report.summary();
+        self.notify(format!("Imported {name}: {summary}"));
+        let pages = report.image_only_pages.clone();
+        self.report = Some(report);
+        if !pages.is_empty() {
+            self.review_notes.insert(
+                0,
+                format!(
+                    "{} page(s) are scanned images and need OCR (coming in v1.0)",
+                    pages.len()
+                ),
+            );
+        }
+        if self.ai.is_configured() && self.settings.ai_on_import && !self.ai.ask_before_sending {
+            self.run_semantic_pass();
+        } else if !self.ai.is_configured() {
+            if let Some(r) = &self.report {
+                let ro = pm_ai::rules_only(r);
+                self.review_notes.extend(ro.summary.notes);
+            }
+        }
+    }
+
+    /// Run the AI structure pass on the current document (IMP-22).
+    pub(crate) fn run_semantic_pass(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        let report = self.report.clone().unwrap_or_default();
+        let doc = self.doc.clone();
+        let cfg = self.ai.clone();
+        let spend = self.spend.clone();
+        let (tx, rx) = channel();
+        let progress = Arc::new(Mutex::new("Understanding the document…".to_string()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (p2, c2) = (progress.clone(), cancel.clone());
+        let cache_dir = settings::data_dir().join("ai-cache");
+        std::thread::spawn(move || {
+            let provider = match pm_ai::connect(&cfg, spend.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(JobResult::Semantic {
+                        result: Err(e.to_string()),
+                        spend,
+                    });
+                    return;
+                }
+            };
+            let opts = pm_ai::SemanticOptions {
+                cache_dir: Some(cache_dir),
+                ..Default::default()
+            };
+            let result = pm_ai::run_semantic_pass(&provider, &cfg, &doc, &report, &opts, &|p| {
+                if let Ok(mut m) = p2.lock() {
+                    *m = format!("{} ({}/{})", p.message, p.batch + 1, p.batches.max(1));
+                }
+                !c2.load(Ordering::Relaxed)
+            })
+            .map_err(|e| e.to_string());
+            let _ = tx.send(JobResult::Semantic {
+                result,
+                spend: provider.spend(),
+            });
+        });
+        self.job = Some(Job {
+            label: "AI is reading the structure".into(),
+            rx,
+            progress,
+            cancel,
+            started: Instant::now(),
+        });
+    }
+
+    /// Facts about the current layout for the assistant.
+    pub(crate) fn facts(&self) -> LayoutFacts {
+        let mut f = LayoutFacts {
+            pages: self.layout.pages.len() as u32,
+            overset: self.layout.overset_lines > 0,
+            ..LayoutFacts::default()
+        };
+        let mut seen = std::collections::HashSet::new();
+        for p in &self.layout.pages {
+            for a in &p.blocks {
+                if seen.insert(a.block) {
+                    f.block_pages.push((a.block, p.index as u32 + 1));
+                }
+            }
+            // A heading whose area ends the last frame of the page is stranded.
+            if let Some(last) = p.blocks.last() {
+                if self
+                    .doc
+                    .block(last.block)
+                    .is_some_and(|b| b.role.is_heading())
+                    && p.index + 1 < self.layout.pages.len()
+                {
+                    f.stranded_headings.push(LineIssue {
+                        page: p.index as u32 + 1,
+                        block: last.block,
+                    });
+                }
+            }
+        }
+        if self.layout.widows_orphans > 0 {
+            f.notes.push(format!(
+                "{} paragraph breaks leave a single line at a column edge",
+                self.layout.widows_orphans
+            ));
+        }
+        f
+    }
+
+    /// Send a message to the assistant (AI-02).
+    pub(crate) fn send_to_assistant(&mut self, msg: String) {
+        if self.job.is_some() || msg.trim().is_empty() {
+            return;
+        }
+        if !self.ai.is_configured() {
+            self.notify("Add a Claude API key in the AI tab first");
+            return;
+        }
+        let doc = self.doc.clone();
+        let cfg = self.ai.clone();
+        let spend = self.spend.clone();
+        let facts = self.facts();
+        let mut conv = self.conversation.clone();
+        let (tx, rx) = channel();
+        let progress = Arc::new(Mutex::new("Thinking…".to_string()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        std::thread::spawn(move || {
+            let provider = match pm_ai::connect(&cfg, spend.clone()) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(JobResult::Assistant {
+                        result: Err(e.to_string()),
+                        conversation: conv,
+                        spend,
+                    });
+                    return;
+                }
+            };
+            let result = pm_ai::Assistant::send(&provider, &cfg, &doc, &facts, &mut conv, &msg)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(JobResult::Assistant {
+                result,
+                conversation: conv,
+                spend: provider.spend(),
+            });
+        });
+        self.job = Some(Job {
+            label: "Assistant".into(),
+            rx,
+            progress,
+            cancel,
+            started: Instant::now(),
+        });
+    }
+
+    fn poll_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let Ok(res) = job.rx.try_recv() else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        };
+        self.job = None;
+        match res {
+            JobResult::Imported {
+                result,
+                path,
+                bytes,
+            } => match result {
+                Ok(imp) => self.finish_import(imp, path, bytes),
+                Err(e) => {
+                    self.show_start = self.layout.pages.is_empty();
+                    self.notify(format!("Import failed: {e}"));
+                }
+            },
+            JobResult::Semantic { result, spend } => {
+                self.spend = spend;
+                let _ = self.spend.save(&spend_path());
+                match result {
+                    Ok(r) => {
+                        let headline = r.summary.headline();
+                        self.apply("AI structure", r.command);
+                        self.flagged = r.summary.low_confidence.clone();
+                        self.review_notes.extend(r.summary.notes.clone());
+                        self.notify(format!("AI: {headline}"));
+                    }
+                    Err(e) => self.notify(format!("AI structure pass failed: {e}")),
+                }
+            }
+            JobResult::Assistant {
+                result,
+                conversation,
+                spend,
+            } => {
+                self.spend = spend;
+                let _ = self.spend.save(&spend_path());
+                match result {
+                    Ok(turn) => {
+                        self.conversation = conversation;
+                        if turn.proposed.is_some() {
+                            self.proposal = Some(turn);
+                        }
+                    }
+                    Err(e) => self.notify(format!("Assistant: {e}")),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn accept_proposal(&mut self) {
+        if let Some(turn) = self.proposal.take() {
+            if let Some(cmd) = turn.proposed {
+                self.apply("Assistant edit", cmd);
+                self.conversation.mark_applied(true);
+            }
+        }
+    }
+
+    pub(crate) fn reject_proposal(&mut self) {
+        if self.proposal.take().is_some() {
+            self.conversation.mark_applied(false);
+        }
+    }
+
+    fn package(&self) -> Package {
+        Package {
+            doc: self.doc.clone(),
+            source: self.source.clone(),
+            thumbnail: self.thumbnail(),
+        }
+    }
+
+    /// First page as a small PNG for file browsers.
+    fn thumbnail(&self) -> Option<Vec<u8>> {
+        let page = self.layout.pages.first()?;
+        let mut glyphs = pm_render::GlyphCache::default();
+        let mut images = pm_render::ImageCache::default();
+        let scale = (256.0 / page.height) as f32;
+        let pm = pm_render::render_page_with(
+            page,
+            &self.book,
+            &mut glyphs,
+            &mut images,
+            &self.doc.assets,
+            scale,
+            pm_render::Ink::default(),
+        )?;
+        pm.encode_png().ok()
+    }
+
+    pub(crate) fn save(&mut self) -> bool {
+        self.finish_edit();
+        match self.path.clone() {
+            Some(p) => self.save_to(&p),
+            None => self.save_as(),
+        }
+    }
+
+    pub(crate) fn save_as(&mut self) -> bool {
+        self.finish_edit();
+        let name = format!("{}.{}", sanitize(&self.title()), pm_file::EXTENSION);
+        let Some(mut path) = rfd::FileDialog::new()
+            .add_filter("Page maker document", &[pm_file::EXTENSION])
+            .set_file_name(name)
+            .save_file()
+        else {
+            return false;
+        };
+        if path.extension().is_none() {
+            path.set_extension(pm_file::EXTENSION);
+        }
+        self.save_to(&path)
+    }
+
+    fn save_to(&mut self, path: &Path) -> bool {
+        match pm_file::save(path, &self.package()) {
+            Ok(()) => {
+                self.path = Some(path.to_path_buf());
+                self.dirty = false;
+                let _ = std::fs::remove_file(&self.autosave_path);
+                self.settings.add_recent(path.to_path_buf());
+                self.notify(format!("Saved {}", path.display()));
+                true
+            }
+            Err(e) => {
+                self.notify(format!("Save failed: {e}"));
+                false
+            }
+        }
+    }
+
+    fn autosave(&mut self) {
+        if !self.dirty || self.last_autosave.elapsed().as_secs() < 30 {
+            return;
+        }
+        self.last_autosave = Instant::now();
+        if let Some(d) = self.autosave_path.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        let pkg = Package {
+            doc: self.doc.clone(),
+            source: self.source.clone(),
+            thumbnail: None,
+        };
+        let _ = pm_file::save(&self.autosave_path, &pkg);
+    }
+
+    pub(crate) fn recover_from(&mut self, path: &Path) {
+        match pm_file::open(path) {
+            Ok(pkg) => {
+                self.reset_with(pkg.doc, None, pkg.source);
+                self.dirty = true;
+                let _ = std::fs::remove_file(path);
+                self.recover.retain(|p| p != path);
+                self.notify("Recovered unsaved document — save it to keep it");
+            }
+            Err(e) => self.notify(format!("Could not recover: {e}")),
+        }
+    }
+
+    pub(crate) fn discard_recovery(&mut self) {
+        for p in self.recover.drain(..) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    pub(crate) fn export_pdf(&mut self, d: &ExportDialog) {
+        self.finish_edit();
+        let name = format!("{}.pdf", sanitize(&self.title()));
+        let Some(path) = rfd::FileDialog::new()
             .add_filter("PDF", &["pdf"])
             .set_file_name(name)
             .save_file()
         else {
             return;
         };
-        let bytes = pm_pdf::export(
-            &self.layout,
-            &self.book,
-            &pm_pdf::PdfOptions {
-                title: self.title.clone(),
-                include_bleed: true,
-            },
-        );
+        let bytes = self.pdf_bytes(d);
         match std::fs::write(&path, bytes) {
-            Ok(()) => self.notify(format!("Exported {} pages", self.layout.pages.len())),
+            Ok(()) => self.notify(format!(
+                "Exported {} pages to {}",
+                self.layout.pages.len(),
+                path.display()
+            )),
             Err(e) => self.notify(format!("Export failed: {e}")),
         }
     }
 
-    fn set_size(&mut self, size: PageSize) {
-        self.doc.setup.size = size;
-        self.relayout();
-        self.canvas.fit_requested = true;
+    pub(crate) fn pdf_bytes(&self, d: &ExportDialog) -> Vec<u8> {
+        pm_pdf::export_with(
+            &self.layout,
+            &self.book,
+            &self.doc.assets,
+            &pm_pdf::PdfOptions {
+                title: self.title(),
+                author: self.doc.meta.author.clone(),
+                language: self.doc.meta.language.clone(),
+                include_bleed: d.bleed,
+                crop_marks: d.crop_marks,
+                pages: (!d.all_pages).then_some((d.from, d.to)),
+                bookmarks: true,
+            },
+        )
     }
 
-    // ---- chrome -------------------------------------------------------------
-
-    fn top_bar(&mut self, ui: &mut Ui) {
-        let pal = *self.palette();
-        ui.horizontal_centered(|ui| {
-            // Logo mark.
-            let (r, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-            ui.painter().rect_filled(r, CornerRadius::same(6), pal.text);
-            ui.painter().text(
-                r.center(),
-                Align2::CENTER_CENTER,
-                "P",
-                theme::medium(12.0),
-                pal.panel,
-            );
-            ui.add_space(6.0);
-            ui.label(RichText::new(&self.title).font(theme::medium(12.5)));
-            ui.label(RichText::new("—  Draft").color(pal.muted));
-
-            // Tools, centred.
-            let tools_w = 3.0 * 32.0 + 2.0 * 2.0;
-            let center = ui.max_rect().center().x;
-            let gap = (center - tools_w / 2.0 - ui.cursor().min.x).max(8.0);
-            ui.add_space(gap);
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (tool, icon, tip) in [
-                (Tool::Select, Icon::Pointer, "Select  V"),
-                (Tool::Text, Icon::Text, "Text  T"),
-                (Tool::Hand, Icon::Hand, "Hand  H  (or hold Space)"),
-            ] {
-                if icon_button(ui, icon, self.canvas.tool == tool, &pal)
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    self.canvas.tool = tool;
-                }
-            }
-            ui.spacing_mut().item_spacing.x = 8.0;
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if primary_button(ui, "Export PDF", &pal).clicked() {
-                    self.export_pdf();
-                }
-                ui.add_space(4.0);
-                let zoom_label = format!("{:.0}%", self.canvas.zoom * 100.0);
-                egui::containers::menu::MenuButton::new(RichText::new(zoom_label).color(pal.text))
-                    .ui(ui, |ui| {
-                        ui.set_min_width(160.0);
-                        let view = ui.ctx().content_rect().size();
-                        if ui.button("Zoom to fit        Ctrl 0").clicked() {
-                            self.canvas.fit_requested = true;
-                        }
-                        if ui.button("100%                  Ctrl 1").clicked() {
-                            self.canvas.set_zoom_centered(1.0, view);
-                        }
-                        if ui.button("Zoom in              Ctrl +").clicked() {
-                            self.canvas.zoom_by(1.25, view);
-                        }
-                        if ui.button("Zoom out            Ctrl −").clicked() {
-                            self.canvas.zoom_by(0.8, view);
-                        }
-                        ui.separator();
-                        ui.checkbox(&mut self.canvas.show_guides, "Show guides");
-                        let mut dark = self.dark;
-                        if ui.checkbox(&mut dark, "Dark interface").changed() {
-                            self.dark = dark;
-                            theme::apply(ui.ctx(), self.palette(), dark);
-                        }
-                    });
-            });
-        });
-    }
-
-    fn pages_panel(&mut self, ui: &mut Ui) {
-        let pal = *self.palette();
-        ui.add_space(12.0);
-        section_title(ui, "Document", &pal);
-        ui.add_space(2.0);
-        if subtle_button(ui, "Import text…", &pal)
-            .on_hover_text("Markdown or plain text (.md, .txt)")
-            .clicked()
-        {
-            self.import();
-        }
-        if subtle_button(ui, "Load sample", &pal).clicked() {
-            self.source = SAMPLE.to_string();
-            self.title = "The Art of the Page".into();
-            self.rebuild_document();
-            self.canvas.fit_requested = true;
-        }
-        ui.add_space(14.0);
-        divider(ui, &pal);
-        ui.add_space(10.0);
-        section_title(ui, &format!("Pages  ·  {}", self.layout.pages.len()), &pal);
-        ui.add_space(4.0);
-
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let w = ui.available_width();
-                let facing = self.doc.setup.facing_pages;
-                let pages = &self.layout.pages;
-                let thumb_h = 64.0;
-                let mut i = 0;
-                while i < pages.len() {
-                    // One row per spread (facing) or per page.
-                    let row: Vec<usize> = if facing && i > 0 {
-                        (i..(i + 2).min(pages.len())).collect()
-                    } else {
-                        vec![i]
-                    };
-                    let (row_rect, resp) =
-                        ui.allocate_exact_size(vec2(w, thumb_h + 22.0), Sense::click());
-                    let selected = row.contains(&self.canvas.current_page);
-                    if selected {
-                        ui.painter().rect_filled(
-                            row_rect.shrink2(vec2(4.0, 1.0)),
-                            CornerRadius::same(6),
-                            pal.accent_soft,
-                        );
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(
-                            row_rect.shrink2(vec2(4.0, 1.0)),
-                            CornerRadius::same(6),
-                            pal.hover,
-                        );
-                    }
-                    let p0 = &pages[row[0]];
-                    let scale = thumb_h / p0.height as f32;
-                    let pw = p0.width as f32 * scale;
-                    let total = pw * if facing { 2.0 } else { 1.0 };
-                    let mut x = row_rect.center().x - total / 2.0;
-                    if facing && i == 0 {
-                        x += pw;
-                    }
-                    for &pi in &row {
-                        let r = egui::Rect::from_min_size(
-                            egui::pos2(x, row_rect.min.y + 6.0),
-                            vec2(pw, thumb_h),
-                        );
-                        ui.painter()
-                            .rect_filled(r, CornerRadius::same(1), Color32::WHITE);
-                        ui.painter().rect_stroke(
-                            r,
-                            CornerRadius::same(1),
-                            Stroke::new(1.0, pal.border),
-                            StrokeKind::Inside,
-                        );
-                        // Suggest text lines.
-                        let p = &pages[pi];
-                        for f in &p.frames {
-                            let fr = egui::Rect::from_min_size(
-                                r.min + vec2(f.rect.x as f32, f.rect.y as f32) * scale,
-                                vec2(f.rect.w as f32, f.rect.h as f32) * scale,
-                            );
-                            let lines = p
-                                .runs
-                                .iter()
-                                .filter(|g| {
-                                    (g.x as f32) >= f.rect.x as f32
-                                        && (g.x as f32) < (f.rect.x + f.rect.w) as f32
-                                })
-                                .map(|g| g.y as i64)
-                                .collect::<std::collections::BTreeSet<_>>();
-                            for y in lines.iter().step_by(2) {
-                                let yy = r.min.y + *y as f32 * scale;
-                                ui.painter().line_segment(
-                                    [egui::pos2(fr.min.x, yy), egui::pos2(fr.max.x, yy)],
-                                    Stroke::new(0.6, pal.faint.gamma_multiply(0.7)),
-                                );
-                            }
-                        }
-                        x += pw;
-                    }
-                    let label = if row.len() == 2 {
-                        format!("{}–{}", row[0] + 1, row[1] + 1)
-                    } else {
-                        format!("{}", row[0] + 1)
-                    };
-                    ui.painter().text(
-                        egui::pos2(row_rect.center().x, row_rect.max.y - 7.0),
-                        Align2::CENTER_CENTER,
-                        label,
-                        egui::FontId::proportional(10.5),
-                        if selected { pal.accent } else { pal.muted },
-                    );
-                    if resp.clicked() {
-                        self.canvas.scroll_to_page = Some(row[0]);
-                        self.canvas.current_page = row[0];
-                    }
-                    i += row.len();
-                }
-            });
-    }
-
-    fn inspector(&mut self, ui: &mut Ui) {
-        let pal = *self.palette();
-        let mut changed = false;
-        ui.add_space(12.0);
-
-        // ---- Page size
-        section_title(ui, "Page", &pal);
-        ui.add_space(2.0);
-        let current = self
-            .preset
-            .and_then(|i| self.presets.get(i))
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Custom".into());
-        let mut pick: Option<usize> = None;
-        egui::ComboBox::from_id_salt("preset")
-            .width(ui.available_width())
-            .height(420.0)
-            .selected_text(current)
-            .show_ui(ui, |ui| {
-                let mut last_group = String::new();
-                for (i, p) in self.presets.iter().enumerate() {
-                    if p.group != last_group {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(&p.group).small().color(pal.muted));
-                        last_group = p.group.clone();
-                    }
-                    let dims = describe_size(p.width_pt(), p.height_pt(), p.unit);
-                    let text = format!("{}    {}", p.name, dims);
-                    if ui.selectable_label(self.preset == Some(i), text).clicked() {
-                        pick = Some(i);
-                    }
-                }
-            });
-        if let Some(i) = pick {
-            let p = self.presets[i].clone();
-            self.preset = Some(i);
-            let landscape = self.doc.setup.size.width > self.doc.setup.size.height;
-            let mut size = p.size();
-            if landscape && p.shape() == pm_model::page::Shape::Portrait {
-                size = size.oriented(Orientation::Landscape);
-            }
-            self.unit = if p.unit == Unit::In {
-                Unit::In
-            } else {
-                Unit::Mm
-            };
-            let fresh = PageSetup::for_preset(&p);
-            self.doc.setup.bleed = fresh.bleed;
-            self.set_size(size);
-        }
-
-        ui.add_space(4.0);
-        let mut w = self.unit.from_pt(self.doc.setup.size.width);
-        let mut h = self.unit.from_pt(self.doc.setup.size.height);
-        let (cw, ch) = (w, h);
-        ui.horizontal(|ui| {
-            let fw = (ui.available_width() - 8.0) / 2.0;
-            field(ui, "W", &mut w, self.unit, fw, &pal);
-            field(ui, "H", &mut h, self.unit, fw, &pal);
-        });
-        if w != cw || h != ch {
-            if let Ok(size) = PageSize::new(self.unit.to_pt(w), self.unit.to_pt(h)) {
-                self.preset = None;
-                self.set_size(size);
-            }
-        }
-
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            let s = self.doc.setup.size;
-            let portrait = s.width <= s.height;
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if icon_button(ui, Icon::Portrait, portrait, &pal)
-                .on_hover_text("Portrait")
-                .clicked()
-                && !portrait
-            {
-                self.set_size(s.oriented(Orientation::Portrait));
-            }
-            if icon_button(ui, Icon::Landscape, !portrait && s.width != s.height, &pal)
-                .on_hover_text("Landscape")
-                .clicked()
-                && portrait
-            {
-                self.set_size(s.oriented(Orientation::Landscape));
-            }
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.add_space(6.0);
-            for (u, label) in [(Unit::Mm, "mm"), (Unit::In, "in"), (Unit::Pt, "pt")] {
-                if chip(ui, label, self.unit == u, &pal).clicked() {
-                    self.unit = u;
-                }
-            }
-        });
-        ui.add_space(4.0);
-        let mut facing = self.doc.setup.facing_pages;
-        if ui.checkbox(&mut facing, "Facing pages").changed() {
-            self.doc.setup.facing_pages = facing;
-            changed = true;
-            self.canvas.fit_requested = true;
-        }
-
-        ui.add_space(14.0);
-        divider(ui, &pal);
-        ui.add_space(10.0);
-
-        // ---- Margins
-        section_title(ui, "Margins", &pal);
-        ui.add_space(2.0);
-        let facing = self.doc.setup.facing_pages;
-        let m = &mut self.doc.setup.margins;
-        let mut vals = [m.top, m.bottom, m.left, m.right].map(|v| self.unit.from_pt(v));
-        let before = vals;
-        let labels = if facing {
-            ["Top", "Bottom", "Inside", "Outside"]
-        } else {
-            ["Top", "Bottom", "Left", "Right"]
+    /// Print through the system PDF viewer (EXP-04).
+    pub(crate) fn print(&mut self) {
+        let d = ExportDialog {
+            preset: 1,
+            crop_marks: false,
+            bleed: false,
+            all_pages: true,
+            from: 1,
+            to: self.layout.pages.len(),
         };
-        egui::Grid::new("margins")
-            .num_columns(2)
-            .spacing(vec2(8.0, 6.0))
-            .show(ui, |ui| {
-                let fw = (ui.available_width() - 8.0) / 2.0;
-                for k in 0..4 {
-                    field(ui, labels[k], &mut vals[k], self.unit, fw, &pal);
-                    if k % 2 == 1 {
-                        ui.end_row();
-                    }
-                }
-            });
-        if vals != before {
-            let [t, b, l, r] = vals.map(|v| self.unit.to_pt(v.max(0.0)));
-            *m = Insets {
-                top: t,
-                bottom: b,
-                left: l,
-                right: r,
-            };
-            changed = true;
+        let path = std::env::temp_dir().join(format!("{}-print.pdf", sanitize(&self.title())));
+        if let Err(e) = std::fs::write(&path, self.pdf_bytes(&d)) {
+            self.notify(format!("Print failed: {e}"));
+            return;
         }
-
-        ui.add_space(14.0);
-        divider(ui, &pal);
-        ui.add_space(10.0);
-
-        // ---- Columns & bleed
-        section_title(ui, "Columns", &pal);
-        ui.add_space(2.0);
-        let mut cols = self.doc.setup.columns as f64;
-        let mut gutter = self.unit.from_pt(self.doc.setup.gutter);
-        let (c0, g0) = (cols, gutter);
-        ui.horizontal(|ui| {
-            let fw = (ui.available_width() - 8.0) / 2.0;
-            ui.add_sized(
-                vec2(fw, 26.0),
-                DragValue::new(&mut cols)
-                    .range(1.0..=8.0)
-                    .speed(0.05)
-                    .prefix("Count  ")
-                    .fixed_decimals(0),
-            );
-            field(ui, "Gap", &mut gutter, self.unit, fw, &pal);
-        });
-        if cols != c0 || gutter != g0 {
-            self.doc.setup.columns = cols.round().clamp(1.0, 8.0) as u32;
-            self.doc.setup.gutter = self.unit.to_pt(gutter.max(0.0));
-            changed = true;
+        let opened = if cfg!(windows) {
+            std::process::Command::new("cmd")
+                .args(["/C", "start", ""])
+                .arg(&path)
+                .spawn()
+        } else if cfg!(target_os = "macos") {
+            std::process::Command::new("open").arg(&path).spawn()
+        } else {
+            std::process::Command::new("xdg-open").arg(&path).spawn()
+        };
+        match opened {
+            Ok(_) => self.notify("Opened in your PDF viewer — print from there"),
+            Err(e) => self.notify(format!("Could not open the PDF viewer: {e}")),
         }
-        ui.add_space(8.0);
-        section_title(ui, "Bleed", &pal);
-        ui.add_space(2.0);
-        let mut bleed = self.unit.from_pt(self.doc.setup.bleed.top);
-        let b0 = bleed;
-        ui.horizontal(|ui| {
-            let fw = (ui.available_width() - 8.0) / 2.0;
-            field(ui, "All", &mut bleed, self.unit, fw, &pal);
-        });
-        if bleed != b0 {
-            self.doc.setup.bleed = Insets::uniform(self.unit.to_pt(bleed.max(0.0)));
-            changed = true;
-        }
-
-        ui.add_space(14.0);
-        divider(ui, &pal);
-        ui.add_space(10.0);
-
-        // ---- Type
-        section_title(ui, "Text", &pal);
-        ui.add_space(2.0);
-        let mut size = self.body_size;
-        ui.horizontal(|ui| {
-            let fw = (ui.available_width() - 8.0) / 2.0;
-            ui.add_sized(
-                vec2(fw, 26.0),
-                DragValue::new(&mut size)
-                    .range(6.0..=24.0)
-                    .speed(0.05)
-                    .prefix("Size  ")
-                    .suffix(" pt")
-                    .max_decimals(1),
-            );
-        });
-        if size != self.body_size {
-            self.body_size = size;
-            self.doc.styles = StyleSheet::book(Pt(size));
-            changed = true;
-        }
-
-        if changed {
-            self.relayout();
-        }
-
-        // ---- Footer: stats
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.add_space(10.0);
-            let words: usize = self
-                .doc
-                .stories
-                .iter()
-                .flat_map(|s| &s.blocks)
-                .map(|b| b.text().split_whitespace().count())
-                .sum();
-            ui.label(
-                RichText::new(format!(
-                    "{} pages  ·  {} words  ·  layout {:.1} ms",
-                    self.layout.pages.len(),
-                    words,
-                    self.layout_ms
-                ))
-                .small()
-                .color(pal.muted),
-            );
-            if let Some((msg, at)) = &self.status {
-                if at.elapsed().as_secs() < 6 {
-                    ui.label(RichText::new(msg).small().color(pal.text));
-                }
-            }
-        });
     }
 
-    fn shortcuts(&mut self, ctx: &egui::Context, view: Vec2) {
-        // Read focus before `input`: egui's context locks must not be nested.
-        let typing = ctx.memory(|m| m.focused().is_some());
-        let (fit, one, zin, zout, v, t, h, export, open) = ctx.input(|i| {
-            let c = i.modifiers.command;
-            (
-                c && i.key_pressed(egui::Key::Num0),
-                c && i.key_pressed(egui::Key::Num1),
-                c && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
-                c && i.key_pressed(egui::Key::Minus),
-                !c && !typing && i.key_pressed(egui::Key::V),
-                !c && !typing && i.key_pressed(egui::Key::T),
-                !c && !typing && i.key_pressed(egui::Key::H),
-                c && i.key_pressed(egui::Key::E),
-                c && i.key_pressed(egui::Key::O),
+    pub(crate) fn package_for_handoff(&mut self) {
+        let Some(dir) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let stem = sanitize(&self.title());
+        let target = dir.join(format!("{stem} package"));
+        match pm_file::package_for_handoff(&target, &self.package(), &stem) {
+            Ok(_) => {
+                let pdf = self.pdf_bytes(&ExportDialog {
+                    preset: 2,
+                    crop_marks: true,
+                    bleed: true,
+                    all_pages: true,
+                    from: 1,
+                    to: self.layout.pages.len(),
+                });
+                let _ = std::fs::write(target.join(format!("{stem}.pdf")), pdf);
+                self.notify(format!("Packaged into {}", target.display()));
+            }
+            Err(e) => self.notify(format!("Packaging failed: {e}")),
+        }
+    }
+
+    /// Place an image after the selection (IMG-01).
+    pub(crate) fn place_image_dialog(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "Images",
+                &["png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp"],
             )
+            .pick_file()
+        else {
+            return;
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => self.place_image(bytes, &path),
+            Err(e) => self.notify(format!("Could not read image: {e}")),
+        }
+    }
+
+    pub(crate) fn place_image(&mut self, bytes: Vec<u8>, path: &Path) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "image".into());
+        let Ok(imp) = pm_import::import(
+            &bytes,
+            &name,
+            self.doc.setup.clone(),
+            self.doc.styles.clone(),
+        ) else {
+            self.notify("That file is not an image this app can read");
+            return;
+        };
+        let Some(asset) = imp.doc.assets.first() else {
+            return;
+        };
+        let (story, index) = match self.selected.and_then(|id| self.story_of(id)) {
+            Some((s, i)) => (s, i + 1),
+            None => match self.doc.stories.first() {
+                Some(s) => (s.id, s.blocks.len()),
+                None => return,
+            },
+        };
+        // Assets are not part of undo; adding one is harmless if the insert is undone.
+        let id = self.doc.add_asset(
+            asset.name.clone(),
+            asset.mime.clone(),
+            asset.bytes.to_vec(),
+            asset.width_px,
+            asset.height_px,
+        );
+        let mut b = Block::new(BlockId(0), Role::Figure, vec![]);
+        b.figure = Some(pm_model::doc::Figure {
+            asset: id,
+            alt: String::new(),
+            width: 1.0,
         });
-        if fit {
+        self.apply(
+            "Place image",
+            Command::Insert {
+                story,
+                index,
+                block: Box::new(b),
+            },
+        );
+    }
+
+    // ---- input --------------------------------------------------------------
+
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        let Some(f) = dropped.into_iter().next() else {
+            return;
+        };
+        let path = f.path().to_path_buf();
+        let bytes = match f.bytes() {
+            Ok(b) => b,
+            Err(e) => {
+                self.notify(format!("Could not read dropped file: {e}"));
+                return;
+            }
+        };
+        let name = path.to_string_lossy().into_owned();
+        let is_image = matches!(pm_import::sniff(&bytes, &name), Some(SourceKind::Image));
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(pm_file::EXTENSION))
+        {
+            self.open_path(&path);
+        } else if is_image && !self.show_start {
+            self.place_image(bytes, &path);
+        } else {
+            self.import_bytes(bytes, path);
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, view: egui::Vec2) {
+        let typing = ctx.memory(|m| m.focused().is_some());
+        let k = ctx.input(|i| {
+            let c = i.modifiers.command;
+            let sh = i.modifiers.shift;
+            let free = !c && !typing;
+            Keys {
+                fit: c && i.key_pressed(egui::Key::Num0),
+                one: c && i.key_pressed(egui::Key::Num1),
+                zin: c && (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals)),
+                zout: c && i.key_pressed(egui::Key::Minus),
+                v: free && i.key_pressed(egui::Key::V),
+                t: free && i.key_pressed(egui::Key::T),
+                h: free && i.key_pressed(egui::Key::H),
+                export: c && i.key_pressed(egui::Key::E),
+                open: c && !sh && i.key_pressed(egui::Key::O),
+                import: c && i.key_pressed(egui::Key::I),
+                save: c && !sh && i.key_pressed(egui::Key::S),
+                save_as: c && sh && i.key_pressed(egui::Key::S),
+                new: c && i.key_pressed(egui::Key::N),
+                print: c && i.key_pressed(egui::Key::P),
+                undo: c && !sh && i.key_pressed(egui::Key::Z) && !typing,
+                redo: c
+                    && ((sh && i.key_pressed(egui::Key::Z)) || i.key_pressed(egui::Key::Y))
+                    && !typing,
+                delete: free
+                    && (i.key_pressed(egui::Key::Delete) || i.key_pressed(egui::Key::Backspace)),
+                enter: free && i.key_pressed(egui::Key::Enter),
+                escape: i.key_pressed(egui::Key::Escape),
+                up: free && i.key_pressed(egui::Key::ArrowUp),
+                down: free && i.key_pressed(egui::Key::ArrowDown),
+                alt: i.modifiers.alt,
+            }
+        });
+        if k.fit {
             self.canvas.fit_requested = true;
         }
-        if one {
+        if k.one {
             self.canvas.set_zoom_centered(1.0, view);
         }
-        if zin {
+        if k.zin {
             self.canvas.zoom_by(1.25, view);
         }
-        if zout {
+        if k.zout {
             self.canvas.zoom_by(0.8, view);
         }
-        if v {
+        if k.v {
             self.canvas.tool = Tool::Select;
         }
-        if t {
+        if k.t {
             self.canvas.tool = Tool::Text;
         }
-        if h {
+        if k.h {
             self.canvas.tool = Tool::Hand;
         }
-        if export {
-            self.export_pdf();
+        if k.export {
+            self.open_export_dialog();
         }
-        if open {
-            self.import();
+        if k.open || k.import {
+            self.open_dialog();
+        }
+        if k.save {
+            self.save();
+        }
+        if k.save_as {
+            self.save_as();
+        }
+        if k.new {
+            self.new_document();
+        }
+        if k.print {
+            self.print();
+        }
+        if k.undo {
+            self.undo();
+        }
+        if k.redo {
+            self.redo();
+        }
+        if k.escape {
+            if self.editing.is_some() {
+                self.finish_edit();
+            } else {
+                self.select(None);
+            }
+        }
+        if k.delete && self.editing.is_none() {
+            self.delete_selected();
+        }
+        if k.enter {
+            if let Some(id) = self.selected {
+                self.start_edit(id);
+            }
+        }
+        if (k.up || k.down) && self.editing.is_none() {
+            if let Some((s, i)) = self.selected.and_then(|id| self.story_of(id)) {
+                let len = self
+                    .doc
+                    .stories
+                    .iter()
+                    .find(|x| x.id == s)
+                    .map_or(0, |x| x.blocks.len());
+                let j = if k.up {
+                    i.checked_sub(1)
+                } else {
+                    (i + 1 < len).then_some(i + 1)
+                };
+                if let Some(j) = j {
+                    if k.alt {
+                        let id = self.selected.unwrap_or(BlockId(0));
+                        self.apply("Move", Command::Move { block: id, to: j });
+                    } else {
+                        let id = self
+                            .doc
+                            .stories
+                            .iter()
+                            .find(|x| x.id == s)
+                            .map(|x| x.blocks[j].id);
+                        self.select(id);
+                    }
+                }
+            }
         }
     }
+
+    pub(crate) fn open_export_dialog(&mut self) {
+        self.export_dialog = Some(ExportDialog {
+            preset: 1,
+            crop_marks: false,
+            bleed: true,
+            all_pages: true,
+            from: 1,
+            to: self.layout.pages.len().max(1),
+        });
+    }
+
+    pub(crate) fn set_dark(&mut self, ctx: &egui::Context, dark: bool) {
+        self.dark = dark;
+        theme::apply(ctx, self.palette(), dark);
+        self.settings.dark = Some(dark);
+        self.settings.save();
+    }
+}
+
+struct Keys {
+    fit: bool,
+    one: bool,
+    zin: bool,
+    zout: bool,
+    v: bool,
+    t: bool,
+    h: bool,
+    export: bool,
+    open: bool,
+    import: bool,
+    save: bool,
+    save_as: bool,
+    new: bool,
+    print: bool,
+    undo: bool,
+    redo: bool,
+    delete: bool,
+    enter: bool,
+    escape: bool,
+    up: bool,
+    down: bool,
+    alt: bool,
+}
+
+fn sanitize(s: &str) -> String {
+    let t: String = s
+        .chars()
+        .map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c })
+        .collect();
+    let t = t.trim().to_string();
+    if t.is_empty() {
+        "Untitled".into()
+    } else {
+        t
+    }
+}
+
+fn sample_document(presets: &[Preset]) -> Document {
+    let preset = presets
+        .iter()
+        .find(|p| p.name == "A5")
+        .unwrap_or(&presets[0]);
+    let base = PageSetup::for_preset(preset);
+    let (setup, styles) = templates::apply("Book", &base);
+    let mut d = Document::from_simple_markdown(setup, styles, SAMPLE);
+    d.meta.title = "The Art of the Page".into();
+    d
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         if !self.shown {
             // Some launchers start GUI processes minimised or behind other windows;
             // always come up restored and focused.
             self.shown = true;
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
+        // Unsaved changes: ask before closing.
+        if ctx.input(|i| i.viewport().close_requested()) && self.dirty && !self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+        let title = format!(
+            "{}{} — Page maker",
+            if self.dirty { "• " } else { "" },
+            self.title()
+        );
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+
+        self.poll_job(&ctx);
+        self.handle_drops(&ctx);
+        self.autosave();
         let pal = *self.palette();
-        let view = ui.ctx().content_rect().size();
-        self.shortcuts(&ui.ctx().clone(), view);
+        let view = ctx.content_rect().size();
+        self.shortcuts(&ctx, view);
 
         let bar = Frame::new()
             .fill(pal.panel)
@@ -694,174 +1376,74 @@ impl eframe::App for App {
         let side = Frame::new()
             .fill(pal.panel)
             .inner_margin(Margin::symmetric(12, 0));
-        egui::Panel::left("pages")
-            .exact_size(208.0)
-            .resizable(false)
-            .frame(side)
-            .show(ui, |ui| self.pages_panel(ui));
-        egui::Panel::right("inspector")
-            .exact_size(248.0)
-            .resizable(false)
-            .frame(side)
-            .show(ui, |ui| self.inspector(ui));
+        if !self.show_start {
+            egui::Panel::left("pages")
+                .exact_size(216.0)
+                .resizable(false)
+                .frame(side)
+                .show(ui, |ui| self.left_panel(ui));
+            egui::Panel::right("inspector")
+                .exact_size(272.0)
+                .resizable(false)
+                .frame(side)
+                .show(ui, |ui| self.inspector(ui));
+        }
 
         egui::CentralPanel::no_frame().show(ui, |ui| {
-            let facing = self.doc.setup.facing_pages;
-            self.canvas
-                .show(ui, &self.layout, self.generation, facing, &self.book, &pal);
-        });
-    }
-}
-
-// ---- small widgets -------------------------------------------------------------
-
-fn section_title(ui: &mut Ui, text: &str, pal: &Palette) {
-    ui.label(
-        RichText::new(text)
-            .font(theme::medium(11.5))
-            .color(pal.text),
-    );
-}
-
-fn divider(ui: &mut Ui, pal: &Palette) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().line_segment(
-        [r.left_center(), r.right_center()],
-        Stroke::new(1.0, pal.border),
-    );
-}
-
-/// A compact numeric field with a muted label inside, like a design tool.
-fn field(ui: &mut Ui, label: &str, value: &mut f64, unit: Unit, width: f32, pal: &Palette) {
-    let _ = pal;
-    let decimals = match unit {
-        Unit::In => 3,
-        Unit::Mm | Unit::Cm => 1,
-        _ => 1,
-    };
-    let speed = match unit {
-        Unit::In => 0.01,
-        _ => 0.25,
-    };
-    ui.add_sized(
-        vec2(width, 26.0),
-        DragValue::new(value)
-            .speed(speed)
-            .range(0.0..=5080.0)
-            .max_decimals(decimals)
-            .prefix(format!("{label}  "))
-            .suffix(format!(" {unit}")),
-    );
-}
-
-fn describe_size(w: Pt, h: Pt, unit: Unit) -> String {
-    match unit {
-        Unit::In => format!("{} × {} in", trim(w.to_in()), trim(h.to_in())),
-        Unit::Px => format!(
-            "{} × {} px",
-            trim(Unit::Px.from_pt(w)),
-            trim(Unit::Px.from_pt(h))
-        ),
-        _ => format!("{} × {} mm", trim(w.to_mm()), trim(h.to_mm())),
-    }
-}
-
-fn trim(v: f64) -> String {
-    let s = format!("{v:.2}");
-    s.trim_end_matches('0').trim_end_matches('.').to_string()
-}
-
-fn primary_button(ui: &mut Ui, text: &str, pal: &Palette) -> egui::Response {
-    ui.add(
-        egui::Button::new(
-            RichText::new(text)
-                .color(Color32::WHITE)
-                .font(theme::medium(12.0)),
-        )
-        .fill(pal.accent)
-        .corner_radius(CornerRadius::same(6))
-        .min_size(vec2(0.0, 28.0)),
-    )
-}
-
-fn subtle_button(ui: &mut Ui, text: &str, pal: &Palette) -> egui::Response {
-    ui.add_sized(
-        vec2(ui.available_width(), 28.0),
-        egui::Button::new(RichText::new(text).color(pal.text))
-            .fill(pal.field)
-            .corner_radius(CornerRadius::same(6)),
-    )
-}
-
-fn chip(ui: &mut Ui, text: &str, on: bool, pal: &Palette) -> egui::Response {
-    let (fill, color) = if on {
-        (pal.accent_soft, pal.accent)
-    } else {
-        (Color32::TRANSPARENT, pal.muted)
-    };
-    ui.add(
-        egui::Button::new(RichText::new(text).small().color(color))
-            .fill(fill)
-            .corner_radius(CornerRadius::same(5)),
-    )
-}
-
-#[derive(Debug, Clone, Copy)]
-enum Icon {
-    Pointer,
-    Text,
-    Hand,
-    Portrait,
-    Landscape,
-}
-
-fn icon_button(ui: &mut Ui, icon: Icon, on: bool, pal: &Palette) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 28.0), Sense::click());
-    let p = ui.painter();
-    if on {
-        p.rect_filled(rect, CornerRadius::same(6), pal.accent_soft);
-    } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(6), pal.hover);
-    }
-    let c = if on { pal.accent } else { pal.text };
-    let s = Stroke::new(1.3, c);
-    let m = rect.center();
-    use egui::pos2;
-    match icon {
-        Icon::Pointer => {
-            let pts = vec![
-                pos2(m.x - 4.0, m.y - 7.0),
-                pos2(m.x + 5.0, m.y + 1.5),
-                pos2(m.x + 0.5, m.y + 2.0),
-                pos2(m.x - 1.5, m.y + 6.5),
-                pos2(m.x - 3.0, m.y + 6.0),
-                pos2(m.x - 1.0, m.y + 1.5),
-                pos2(m.x - 4.0, m.y + 4.0),
-            ];
-            p.add(egui::Shape::closed_line(pts, s));
-        }
-        Icon::Text => {
-            p.line_segment([pos2(m.x - 5.5, m.y - 6.0), pos2(m.x + 5.5, m.y - 6.0)], s);
-            p.line_segment([pos2(m.x, m.y - 6.0), pos2(m.x, m.y + 6.5)], s);
-            p.line_segment([pos2(m.x - 2.5, m.y + 6.5), pos2(m.x + 2.5, m.y + 6.5)], s);
-        }
-        Icon::Hand => {
-            // Four fingers and a palm.
-            for (k, len) in [(-4.5f32, 5.0f32), (-1.5, 7.0), (1.5, 7.0), (4.5, 5.0)] {
-                p.line_segment([pos2(m.x + k, m.y), pos2(m.x + k, m.y - len)], s);
+            if self.show_start {
+                self.start_screen(ui);
+                return;
             }
-            let palm =
-                egui::Rect::from_min_max(pos2(m.x - 5.5, m.y - 1.0), pos2(m.x + 5.5, m.y + 6.5));
-            p.rect_stroke(palm, CornerRadius::same(3), s, StrokeKind::Middle);
-        }
-        Icon::Portrait => {
-            let r = egui::Rect::from_center_size(m, vec2(10.0, 14.0));
-            p.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Middle);
-        }
-        Icon::Landscape => {
-            let r = egui::Rect::from_center_size(m, vec2(14.0, 10.0));
-            p.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Middle);
+            let facing = self.doc.setup.facing_pages;
+            let overlay = Overlay {
+                selected: self.selected,
+                flagged: &self.flagged,
+                editing: self.editing.as_ref().map(|e| e.block),
+            };
+            let out = self.canvas.show(
+                ui,
+                &self.layout,
+                self.generation,
+                facing,
+                &self.book,
+                &self.doc.assets,
+                &overlay,
+                &pal,
+            );
+            if let Some((p, x, y)) = out.double_clicked {
+                if let Some(b) = self.layout.block_at(p, x, y) {
+                    self.start_edit(b);
+                }
+            } else if let Some((p, x, y)) = out.clicked {
+                let b = self.layout.block_at(p, x, y);
+                if self.canvas.tool == Tool::Text {
+                    if let Some(b) = b {
+                        self.start_edit(b);
+                    }
+                } else if self.editing.as_ref().map(|e| e.block) != b || b.is_none() {
+                    self.select(b);
+                }
+            } else if out.clicked_empty {
+                self.select(None);
+            }
+            self.text_editor(ui);
+        });
+        self.dialogs(&ctx);
+        if self.allow_close {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
-    resp
+
+    fn on_exit(&mut self) {
+        // Clean exit: the autosave is no longer needed.
+        let _ = std::fs::remove_file(&self.autosave_path);
+    }
+}
+
+impl App {
+    /// Called by the close dialog.
+    pub(crate) fn close_now(&mut self) {
+        self.allow_close = true;
+        self.confirm_close = false;
+    }
 }
