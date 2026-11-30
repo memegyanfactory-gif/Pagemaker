@@ -2063,12 +2063,17 @@ name = "pm-app"
 version = "0.0.1"
 dependencies = [
  "eframe",
+ "pm-ai",
+ "pm-file",
+ "pm-import",
  "pm-layout",
  "pm-model",
  "pm-pdf",
  "pm-render",
  "pm-text",
  "rfd",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

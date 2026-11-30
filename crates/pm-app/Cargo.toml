@@ -20,3 +20,8 @@ pm-pdf.workspace = true
 eframe = { version = "0.37.0", default-features = false, features = ["wgpu", "default_fonts"] }
 rfd = "0.18.0"
 pm-render.workspace = true
+pm-ai.workspace = true
+pm-import.workspace = true
+pm-file.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

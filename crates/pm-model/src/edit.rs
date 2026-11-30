@@ -331,10 +331,7 @@ pub fn replace_text(runs: &[Run], new_text: &str) -> Vec<Run> {
         }
         text.push_str(keep_right);
         if !text.is_empty() {
-            out.push(Run {
-                text,
-                ..r.clone()
-            });
+            out.push(Run { text, ..r.clone() });
         }
     }
     if !inserted_done && !inserted.is_empty() {
@@ -442,14 +439,20 @@ mod tests {
         b.emphasis.bold = true;
         let runs = vec![Run::plain("A "), b, Run::plain(" word.")];
         let out = replace_text(&runs, "A bold new word.");
-        assert_eq!(out.iter().map(|r| r.text.as_str()).collect::<String>(), "A bold new word.");
+        assert_eq!(
+            out.iter().map(|r| r.text.as_str()).collect::<String>(),
+            "A bold new word."
+        );
         assert_eq!(out[1].text, "bold");
         assert!(out[1].emphasis.bold);
         let out = replace_text(&runs, "A bolder word.");
         assert_eq!(out[1].text, "bolder");
         assert!(out[1].emphasis.bold);
         let out = replace_text(&runs, "Nothing");
-        assert_eq!(out.iter().map(|r| r.text.as_str()).collect::<String>(), "Nothing");
+        assert_eq!(
+            out.iter().map(|r| r.text.as_str()).collect::<String>(),
+            "Nothing"
+        );
         let out = replace_text(&[Run::plain("héllo")], "hélló");
         assert_eq!(out[0].text, "hélló");
     }
