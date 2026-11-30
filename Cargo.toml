@@ -18,6 +18,7 @@ pm-pdfin = { path = "crates/pm-pdfin" }
 pm-file = { path = "crates/pm-file" }
 pm-import = { path = "crates/pm-import" }
 pm-ai = { path = "crates/pm-ai" }
+pm-eval = { path = "crates/pm-eval" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

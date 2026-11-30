@@ -2693,6 +2693,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "pm-eval"
+version = "0.0.1"
+dependencies = [
+ "pm-import",
+ "pm-layout",
+ "pm-model",
+ "pm-pdf",
+ "pm-pdfin",
+ "pm-text",
+ "png",
+ "zip",
+]
+
+[[package]]
 name = "pm-file"
 version = "0.0.1"
 dependencies = [
