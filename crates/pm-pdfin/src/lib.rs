@@ -331,6 +331,7 @@ fn analyse<'a>(pdf: &'a Pdf) -> Result<Analysis<'a>, ImportError> {
         has_text: bool,
     }
     let mut pre: Vec<Pre<'a>> = Vec::with_capacity(pages.len());
+    let mut raw = Vec::with_capacity(pages.len());
     let mut fonts = Vec::new();
     for page in pages.iter() {
         let content = it.page(page);
@@ -339,15 +340,14 @@ fn analyse<'a>(pdf: &'a Pdf) -> Result<Analysis<'a>, ImportError> {
         let clusters = geom::raw_lines(&content, &fonts);
         let prelim = geom::split_lines(clusters.clone(), &[]);
         let gutters = geom::find_gutters(&prelim, height);
-        let mut lines = geom::split_lines(clusters, &gutters);
-        geom::assign_columns(&mut lines, &gutters);
-        let has_text = lines.iter().any(|l| {
+        let has_text = prelim.iter().any(|l| {
             l.words
                 .iter()
                 .any(|w| w.text.chars().any(|c| c.is_alphanumeric()))
         });
+        raw.push((clusters, prelim));
         pre.push(Pre {
-            lines,
+            lines: Vec::new(),
             content_images: content.images,
             gutters,
             width,
@@ -356,6 +356,28 @@ fn analyse<'a>(pdf: &'a Pdf) -> Result<Analysis<'a>, ImportError> {
             path_segments: content.path_segments,
             has_text,
         });
+    }
+
+    // Pages whose own column analysis failed (a last page with an empty
+    // column, a page of short lines) borrow the document's usual gutters when
+    // none of their words crosses them.
+    let common = geom::common_gutters(
+        &pre.iter()
+            .map(|p| (p.gutters.as_slice(), p.width))
+            .collect::<Vec<_>>(),
+    );
+    for (p, (clusters, prelim)) in pre.iter_mut().zip(raw) {
+        if let Some((g, w)) = &common {
+            if p.gutters.len() < g.len()
+                && (p.width - w).abs() < 1.0
+                && geom::gutters_fit(&prelim, p.height, g)
+            {
+                p.gutters = g.clone();
+            }
+        }
+        let mut lines = geom::split_lines(clusters, &p.gutters);
+        geom::assign_columns(&mut lines, &p.gutters);
+        p.lines = lines;
     }
 
     // Pass 2: running heads/feet and folios across pages (IMP-17).

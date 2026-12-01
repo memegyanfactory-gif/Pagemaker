@@ -232,8 +232,10 @@ pub fn furniture(pages: &[(&[Line], f32)]) -> HashMap<(usize, usize), BlockKind>
                         p.len() >= need || (one_side && p.len() >= need_side)
                     });
             let key = furniture_key(&text);
+            let caps = text.chars().any(|c| c.is_alphabetic())
+                && text.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase());
             let echoes_heading = n >= 2
-                && l.size < 0.97 * median
+                && (l.size < 0.97 * median || (caps && l.size < 1.15 * median))
                 && key.chars().filter(|c| c.is_alphabetic()).count() >= 4
                 && key.split(' ').count() <= 12
                 && body.contains(&format!(" {key} "));

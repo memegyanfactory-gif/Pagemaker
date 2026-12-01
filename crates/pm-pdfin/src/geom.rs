@@ -550,6 +550,50 @@ fn finish_line(mut words: Vec<Word>, dir: Dir) -> Line {
 
 /// Find column gutters from an x-coverage histogram of horizontal text in the
 /// body band (IMP-14). Returns gutter intervals (x0, x1), left to right.
+/// The gutter set most pages share (positions rounded to 2 pt), with the page
+/// width it was found on; `None` when fewer than two pages agree.
+pub fn common_gutters(pages: &[(&[(f32, f32)], f32)]) -> Option<(Vec<(f32, f32)>, f32)> {
+    // Two gutter sets agree when they have the same count and every gutter's
+    // centre is within 6 pt (gutter edges move with the text beside them).
+    let same = |a: &[(f32, f32)], b: &[(f32, f32)]| {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| ((x.0 + x.1) / 2.0 - (y.0 + y.1) / 2.0).abs() <= 6.0)
+    };
+    let mut best: Option<(usize, usize)> = None;
+    for (i, (g, _)) in pages.iter().enumerate() {
+        if g.is_empty() {
+            continue;
+        }
+        let n = pages.iter().filter(|(h, _)| same(g, h)).count();
+        // Prefer more agreement, then more columns.
+        if best.is_none_or(|(bn, bi)| n > bn || (n == bn && g.len() > pages[bi].0.len())) {
+            best = Some((n, i));
+        }
+    }
+    let (n, i) = best?;
+    (n >= 2).then(|| (pages[i].0.to_vec(), pages[i].1))
+}
+
+/// True when no word in the page body overlaps the interior of any gutter.
+pub fn gutters_fit(lines: &[Line], page_h: f32, gutters: &[(f32, f32)]) -> bool {
+    lines
+        .iter()
+        .filter(|l| l.dir == Dir::H && l.bb[1] > page_h * 0.08 && l.bb[3] < page_h * 0.92)
+        .flat_map(|l| l.words.iter())
+        .all(|w| {
+            gutters
+                .iter()
+                .all(|&(g0, g1)| {
+                    // Only the middle half of the gutter must be free: its
+                    // edges move with each page's line endings.
+                    let q = (g1 - g0) / 4.0;
+                    w.bb[2] <= g0 + q || w.bb[0] >= g1 - q
+                })
+        })
+}
+
 pub fn find_gutters(lines: &[Line], page_h: f32) -> Vec<(f32, f32)> {
     let body: Vec<&Line> = lines
         .iter()
