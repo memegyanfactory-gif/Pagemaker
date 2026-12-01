@@ -150,6 +150,8 @@ fn share(words: &[Word], f: impl Fn(&Word) -> bool) -> f32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Content {
     Text,
+    /// A detected table (cells live on the analysed block).
+    Table,
     /// Index into the page's images.
     Image(usize),
 }
@@ -290,7 +292,9 @@ pub fn raw_lines(content: &PageContent<'_>, fonts: &[FontInfo]) -> Vec<(Dir, Vec
             c.3.len() <= 3
                 && c.3.iter().all(|g| {
                     let t = g.g.text.trim();
-                    !t.is_empty() && t.chars().all(|ch| ch.is_ascii_digit() || "*†‡§".contains(ch))
+                    !t.is_empty()
+                        && t.chars()
+                            .all(|ch| ch.is_ascii_digit() || "*†‡§".contains(ch))
                 })
         };
         let mut i = 0;
@@ -303,7 +307,9 @@ pub fn raw_lines(content: &PageContent<'_>, fonts: &[FontInfo]) -> Vec<(Dir, Vec
             let (mu0, mu1) = clusters[i]
                 .3
                 .iter()
-                .fold((f32::MAX, f32::MIN), |(a, b), g| (a.min(g.u), b.max(g.u + g.g.adv)));
+                .fold((f32::MAX, f32::MIN), |(a, b), g| {
+                    (a.min(g.u), b.max(g.u + g.g.adv))
+                });
             let target = clusters
                 .iter()
                 .enumerate()
@@ -316,7 +322,11 @@ pub fn raw_lines(content: &PageContent<'_>, fonts: &[FontInfo]) -> Vec<(Dir, Vec
                             (mu0 - end).abs() <= 1.0 * c.2 || (g.u - mu1).abs() <= 1.0 * c.2
                         })
                 })
-                .min_by(|a, b| (a.1 .0 / a.1 .1 - mv).abs().total_cmp(&(b.1 .0 / b.1 .1 - mv).abs()))
+                .min_by(|a, b| {
+                    (a.1 .0 / a.1 .1 - mv)
+                        .abs()
+                        .total_cmp(&(b.1 .0 / b.1 .1 - mv).abs())
+                })
                 .map(|(j, _)| j);
             if let Some(j) = target {
                 let moved = std::mem::take(&mut clusters[i].3);
@@ -437,7 +447,9 @@ pub fn split_lines(clusters: Vec<(Dir, Vec<Word>)>, gutters: &[(f32, f32)]) -> V
                 // line belongs to that line, even though it pokes into the gutter.
                 let note_mark = gap < 0.6 * s
                     && w.size < 0.85 * prev.size
-                    && w.text.chars().all(|c| c.is_ascii_digit() || "*†‡§".contains(c))
+                    && w.text
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || "*†‡§".contains(c))
                     && w.text.chars().count() <= 3;
                 if (crosses && !note_mark) || gap > 2.5 * s {
                     lines.push(finish_line(std::mem::take(&mut cur), dir));
@@ -493,7 +505,10 @@ fn attach_note_marks(mut lines: Vec<Line>) -> Vec<Line> {
                 let words = std::mem::take(&mut lines[j].words);
                 let dir = lines[j].dir;
                 let mut words = words;
-                let at = words.iter().position(|x| x.bb[0] > w.bb[0]).unwrap_or(words.len());
+                let at = words
+                    .iter()
+                    .position(|x| x.bb[0] > w.bb[0])
+                    .unwrap_or(words.len());
                 words.insert(at, w);
                 let col = lines[j].col;
                 let mut l = finish_line(words, dir);
@@ -583,14 +598,12 @@ pub fn gutters_fit(lines: &[Line], page_h: f32, gutters: &[(f32, f32)]) -> bool 
         .filter(|l| l.dir == Dir::H && l.bb[1] > page_h * 0.08 && l.bb[3] < page_h * 0.92)
         .flat_map(|l| l.words.iter())
         .all(|w| {
-            gutters
-                .iter()
-                .all(|&(g0, g1)| {
-                    // Only the middle half of the gutter must be free: its
-                    // edges move with each page's line endings.
-                    let q = (g1 - g0) / 4.0;
-                    w.bb[2] <= g0 + q || w.bb[0] >= g1 - q
-                })
+            gutters.iter().all(|&(g0, g1)| {
+                // Only the middle half of the gutter must be free: its
+                // edges move with each page's line endings.
+                let q = (g1 - g0) / 4.0;
+                w.bb[2] <= g0 + q || w.bb[0] >= g1 - q
+            })
         })
 }
 

@@ -170,28 +170,28 @@ const FLOORS: [Floor; 5] = [
     },
     Floor {
         format: Format::Pdf,
-        // Measured 0.976 (Academic italic level-4 headings are merged into
-        // the next paragraph).
-        heading_f1: 0.92,
-        heading_level: 0.95,
-        // Measured 0.993 / 0.991 / 1.000.
-        item_f1: 0.94,
-        item_level: 0.94,
-        item_ordered: 0.95,
-        // Measured 0.000: the PDF importer has no table detection yet.
-        table_f1: None,
-        table_shape: None,
-        figure_f1: Some(0.95),
-        // Measured 0.842: several footnotes in one block, unmarked footnotes.
-        note_links: Some(0.79),
-        // Measured 0.978.
-        matched: 0.92,
-        // Measured 0.002.
-        max_kendall: 0.02,
-        // Measured 0.942.
-        furniture: Some(0.89),
-        // Measured 0.0004 (27 of 71 549 words): split or interleaved lines.
-        max_text_loss: 0.002,
+        // Measured 2026-12-01 (after the importer fixes) minus about 0.03.
+        // Heading F1 1.000, levels 1.000.
+        heading_f1: 0.97,
+        heading_level: 0.97,
+        // Measured 0.999 / 0.990 / 1.000.
+        item_f1: 0.96,
+        item_level: 0.96,
+        item_ordered: 0.97,
+        // Measured 0.965 (ruled tables); shape 0.927.
+        table_f1: Some(0.93),
+        table_shape: Some(0.89),
+        figure_f1: Some(0.97),
+        // Measured 0.994.
+        note_links: Some(0.96),
+        // Measured 0.999.
+        matched: 0.97,
+        // Measured 0.000.
+        max_kendall: 0.01,
+        // Measured 0.993.
+        furniture: Some(0.96),
+        // Measured 0.00004 (3 of 71 549 words).
+        max_text_loss: 0.0005,
     },
 ];
 

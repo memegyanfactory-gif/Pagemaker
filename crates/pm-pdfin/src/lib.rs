@@ -28,6 +28,7 @@ mod geom;
 mod images;
 mod interp;
 mod rules;
+mod tables;
 mod tags;
 
 use geom::{GBlock, Line};
@@ -47,6 +48,8 @@ pub enum BlockKind {
     Code,
     Footnote,
     Figure,
+    /// A ruled table (IMP-34).
+    Table,
     /// Running header (removed from the body).
     Header,
     /// Running footer (removed from the body).
@@ -168,6 +171,8 @@ pub(crate) struct ABlock {
     pub col_first: bool,
     pub col_last: bool,
     pub labelled_by: &'static str,
+    /// Cells of a detected table.
+    pub table: Option<pm_model::doc::Table>,
 }
 
 impl ABlock {
@@ -184,6 +189,7 @@ impl ABlock {
             col_first: false,
             col_last: false,
             labelled_by: "rules",
+            table: None,
         }
     }
 
@@ -292,10 +298,10 @@ fn block_public(g: &GBlock, kind: BlockKind, fonts: &[FontInfo]) -> PdfBlock {
             .map(|w| w.color)
             .unwrap_or([0, 0, 0]),
         lines: g.lines.len(),
-        kind: if g.content == geom::Content::Text {
-            kind
-        } else {
-            BlockKind::Figure
+        kind: match g.content {
+            geom::Content::Text => kind,
+            geom::Content::Table => BlockKind::Table,
+            geom::Content::Image(_) => BlockKind::Figure,
         },
         column: g.col,
     }
@@ -329,6 +335,7 @@ fn analyse<'a>(pdf: &'a Pdf) -> Result<Analysis<'a>, ImportError> {
         obj: Option<ObjectIdentifier>,
         path_segments: usize,
         has_text: bool,
+        rules: Vec<[f32; 4]>,
     }
     let mut pre: Vec<Pre<'a>> = Vec::with_capacity(pages.len());
     let mut raw = Vec::with_capacity(pages.len());
@@ -355,6 +362,7 @@ fn analyse<'a>(pdf: &'a Pdf) -> Result<Analysis<'a>, ImportError> {
             obj: page.raw().obj_id(),
             path_segments: content.path_segments,
             has_text,
+            rules: content.rules,
         });
     }
 
@@ -416,15 +424,40 @@ fn analyse<'a>(pdf: &'a Pdf) -> Result<Analysis<'a>, ImportError> {
             })
             .map(|(k, _)| k)
             .collect();
-        let image_boxes: Vec<[f32; 4]> = keep.iter().map(|&k| p.content_images[k].bbox).collect();
+        let mut image_boxes: Vec<[f32; 4]> =
+            keep.iter().map(|&k| p.content_images[k].bbox).collect();
+        // Ruled tables come out of the flow and are ordered like images.
+        let body_guess = {
+            let mut s: Vec<f32> = body.iter().map(|l| l.size).collect();
+            s.sort_by(|a, b| a.total_cmp(b));
+            s.get(s.len() / 2).copied().unwrap_or(10.0)
+        };
+        let (found, body) = tables::detect(body, &p.rules, body_guess);
+        let n_images = image_boxes.len();
+        for t in &found {
+            image_boxes.push([t.bb[0], t.bb[1], t.bb[2] - t.bb[0], t.bb[3] - t.bb[1]]);
+        }
         let ordered = geom::blocks_in_order(body, &image_boxes, &p.gutters);
         let mut blocks: Vec<ABlock> = ordered
             .into_iter()
             .map(|mut g| {
+                let mut table = None;
                 if let geom::Content::Image(k) = g.content {
-                    g.content = geom::Content::Image(keep[k]);
+                    if k >= n_images {
+                        let f = &found[k - n_images];
+                        table = Some(f.table.clone());
+                        g.content = geom::Content::Table;
+                        g.col = g.col.or(f.col);
+                    } else {
+                        g.content = geom::Content::Image(keep[k]);
+                    }
                 }
-                ABlock::new(g)
+                let mut b = ABlock::new(g);
+                if table.is_some() {
+                    b.kind = BlockKind::Table;
+                    b.table = table;
+                }
+                b
             })
             .collect();
         if let Some(t) = &tags {

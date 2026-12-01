@@ -11,29 +11,17 @@ Corpus: 62 documents generated from fixed seeds (no third-party files): 10 style
 | DOCX (styled) | 10 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 | 1.000 | 1.000 | 0.000 / 0 | n/a | **0.0000** (0 / 21891) |
 | DOCX (hand-formatted) | 10 | 1.000 / 1.000 / **1.000** | 0.879 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 | 1.000 | 1.000 | 0.000 / 0 | n/a | **0.0000** (0 / 17961) |
 | Markdown | 6 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 | 1.000 | 1.000 | 0.000 / 0 | n/a | **0.0000** (0 / 12532) |
-| Plain text | 6 | 1.000 / 1.000 / **1.000** | 0.707 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 | n/a | n/a | n/a | n/a | 1.000 | 0.000 / 0 | n/a | **0.0000** (0 / 10169) |
-| PDF | 30 | 1.000 / 0.953 / **0.976** | 1.000 | 0.993 / 0.993 / **0.993** | 0.990 | 1.000 | n/a / 0.000 / **0.000** | n/a | 1.000 | 0.850 | 0.978 | 0.002 / 7 | 0.942 | **0.0004** (26 / 71549) |
+| Plain text | 6 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 / 1.000 / **1.000** | 1.000 | 1.000 | n/a | n/a | n/a | n/a | 1.000 | 0.000 / 0 | n/a | **0.0000** (0 / 10169) |
+| PDF | 30 | 1.000 / 1.000 / **1.000** | 1.000 | 0.999 / 0.999 / **0.999** | 0.990 | 1.000 | 0.932 / 1.000 / **0.965** | 0.927 | 1.000 | 0.994 | 0.999 | 0.000 / 0 | 0.993 | **0.0000** (3 / 71549) |
 
 How to read it: blocks are matched one to one by normalised text (exact, then word-multiset Dice ≥ 0.6); figures in order. P / R / F1 are micro-averaged over the format. *Level* and *ordered* accuracies are over matched headings / list items. *Footnote links*: share of truth footnotes whose body was found and whose reference sits in the matching block. *Reading order*: Kendall τ distance over matched blocks (0 = perfect) and the count of neighbouring matched blocks out of order. *Header/footer removal*: share of folio and running-head tokens printed on the PDF pages that did not leak into the body. *Text loss*: words (tokens with a letter, case-insensitive) of the truth missing from the import's body, tables, captions and notes; page furniture is ignored. The CI floors in `crates/pm-eval/tests/eval.rs` sit just below these numbers.
 
 ## Page-size matrix (TEST-06)
 
-Every imported document laid out with the Book template at A3, A4, A5, Letter, 6 × 9 in, 5 × 8 in, 4 × 5 in, 4 × 4 in: no overset, every glyph run inside the trim box, no two text runs of a frame overlapping, every letter of the document drawn. Laid out in 0.9 s.
+Every imported document laid out with the Book template at A3, A4, A5, Letter, 6 × 9 in, 5 × 8 in, 4 × 5 in, 4 × 4 in: no overset, every glyph run inside the trim box, no two text runs of a frame overlapping, every letter of the document drawn. Laid out in 1.2 s.
 
 ```
-496 layouts, 4718 pages, 8 problems
-  Panic at 4 × 4 in: 1
-  Panic at 4 × 5 in: 1
-  Panic at 5 × 8 in: 1
-  Panic at 6 × 9 in: 1
-  Panic at A3: 1
-  Panic at A4: 1
-  Panic at A5: 1
-  Panic at Letter: 1
-  e.g. pdf-16-a4-3col-report at A3 page 1: Panic hypher: maximum word length is 45 bytes when `alloc` is disabled
-  e.g. pdf-16-a4-3col-report at A4 page 1: Panic hypher: maximum word length is 45 bytes when `alloc` is disabled
-  e.g. pdf-16-a4-3col-report at A5 page 1: Panic hypher: maximum word length is 45 bytes when `alloc` is disabled
-  e.g. pdf-16-a4-3col-report at Letter page 1: Panic hypher: maximum word length is 45 bytes when `alloc` is disabled
+496 layouts, 4745 pages, 0 problems
 ```
 
 ## Performance (TEST-07)
@@ -42,8 +30,8 @@ Release build, best of three, on the machine that wrote this file (numbers vary 
 
 | Book (6 × 9 in, Book template) | Pages | Cold layout | Warm re-layout | Re-flow to A5 | Open as DOCX (import + layout) |
 |---|---|---|---|---|---|
-| 11 chapters | 107 | 30.7 ms | 3.0 ms | 20.6 ms (118 pages) | 9.5 + 30.7 ms |
-| 36 chapters | 319 | 79.1 ms | 12.9 ms | 65.1 ms (356 pages) | 27.6 + 77.3 ms |
+| 11 chapters | 107 | 90.9 ms | 28.7 ms | 66.7 ms (118 pages) | 29.2 + 102.3 ms |
+| 36 chapters | 319 | 289.2 ms | 101.8 ms | 283.2 ms (356 pages) | 138.1 + 368.0 ms |
 
 Budgets: 100-page re-flow < 200 ms, 300-page layout < 3 s.
 
@@ -101,33 +89,33 @@ Each bug the harness found is a failing, ignored test in `crates/pm-eval/tests/k
 | text-03 |  | 1.000 | 1.000 | n/a | n/a | 0/0 | 0 | n/a | 0/1462 |  |
 | text-04 |  | 1.000 | 1.000 | n/a | n/a | 0/0 | 0 | n/a | 0/1694 |  |
 | text-05 |  | 1.000 | 1.000 | n/a | n/a | 0/0 | 0 | n/a | 0/2096 |  |
-| pdf-00-a4-1col-book | 11 | 1.000 | 1.000 | 0.000 | 1.000 | 13/13 | 0 | 0.684 | 1/2982 | typeface |
-| pdf-01-a5-1col-report | 14 | 1.000 | 0.960 | 0.000 | 1.000 | 20/20 | 1 | 1.000 | 0/2619 |  |
-| pdf-02-letter-1col-academic | 9 | 0.917 | 1.000 | n/a | n/a | 12/12 | 0 | 1.000 | 0/2263 |  |
-| pdf-03-69in-1col-book | 11 | 1.000 | 1.000 | 0.000 | 1.000 | 2/14 | 0 | 0.872 | 0/2600 |  |
-| pdf-04-a4-2col-report | 6 | 1.000 | 0.984 | 0.000 | 1.000 | 11/13 | 1 | 0.958 | 0/2900 |  |
-| pdf-05-letter-2col-academic | 6 | 0.923 | 1.000 | n/a | n/a | 12/15 | 0 | 1.000 | 1/2946 | barrel |
-| pdf-06-a4-3col-book | 2 | 1.000 | 1.000 | 0.000 | 1.000 | 9/10 | 0 | 1.000 | 7/2306 | font height patient push scale style |
-| pdf-07-58in-1col-report | 10 | 1.000 | 1.000 | 0.000 | 1.000 | 14/14 | 0 | 1.000 | 0/2207 |  |
-| pdf-08-a3-3col-academic | 2 | 0.909 | 1.000 | n/a | n/a | 10/13 | 0 | 1.000 | 3/2508 | because hidden sincere |
+| pdf-00-a4-1col-book | 11 | 1.000 | 1.000 | 1.000 | 1.000 | 13/13 | 0 | 1.000 | 0/2982 |  |
+| pdf-01-a5-1col-report | 14 | 1.000 | 1.000 | 0.857 | 1.000 | 20/20 | 0 | 1.000 | 0/2619 |  |
+| pdf-02-letter-1col-academic | 9 | 1.000 | 1.000 | n/a | n/a | 12/12 | 0 | 1.000 | 0/2263 |  |
+| pdf-03-69in-1col-book | 11 | 1.000 | 1.000 | 1.000 | 1.000 | 14/14 | 0 | 1.000 | 0/2600 |  |
+| pdf-04-a4-2col-report | 6 | 1.000 | 1.000 | 1.000 | 1.000 | 13/13 | 0 | 1.000 | 0/2900 |  |
+| pdf-05-letter-2col-academic | 6 | 1.000 | 1.000 | n/a | n/a | 15/15 | 0 | 1.000 | 0/2946 |  |
+| pdf-06-a4-3col-book | 2 | 1.000 | 1.000 | 1.000 | 1.000 | 10/10 | 0 | 1.000 | 0/2306 |  |
+| pdf-07-58in-1col-report | 10 | 1.000 | 1.000 | 1.000 | 1.000 | 14/14 | 0 | 1.000 | 0/2207 |  |
+| pdf-08-a3-3col-academic | 2 | 1.000 | 1.000 | n/a | n/a | 12/13 | 0 | 1.000 | 3/2508 | because hidden sincere |
 | pdf-09-letter-3col-book | 2 | 1.000 | 1.000 | n/a | 1.000 | 6/6 | 0 | 1.000 | 0/1682 |  |
-| pdf-10-a4-1col-report | 12 | 1.000 | 1.000 | 0.000 | 1.000 | 18/18 | 0 | 1.000 | 0/2631 |  |
-| pdf-11-a5-1col-academic | 17 | 0.889 | 1.000 | n/a | n/a | 17/17 | 0 | 1.000 | 0/3722 |  |
-| pdf-12-letter-1col-book | 6 | 1.000 | 1.000 | 0.000 | n/a | 6/6 | 0 | 1.000 | 0/1515 |  |
-| pdf-13-69in-1col-report | 12 | 1.000 | 1.000 | 0.000 | 1.000 | 9/12 | 0 | 0.940 | 0/2337 |  |
-| pdf-14-a4-2col-academic | 4 | 0.917 | 1.000 | n/a | n/a | 14/15 | 0 | 1.000 | 0/2564 |  |
-| pdf-15-letter-2col-book | 4 | 1.000 | 1.000 | 0.000 | 1.000 | 8/8 | 0 | 1.000 | 0/1981 |  |
-| pdf-16-a4-3col-report | 3 | 1.000 | 1.000 | n/a | 1.000 | 12/16 | 0 | 0.571 | 12/2339 | bridge into kitchen marks meadow method modest of |
-| pdf-17-58in-1col-academic | 7 | 0.947 | 1.000 | n/a | n/a | 8/8 | 0 | 1.000 | 0/1792 |  |
-| pdf-18-a3-3col-book | 2 | 1.000 | 0.943 | 0.000 | 1.000 | 11/13 | 2 | 0.800 | 1/2558 | memory |
-| pdf-19-letter-3col-report | 3 | 1.000 | 0.962 | 0.000 | n/a | 9/11 | 1 | 0.429 | 0/2367 |  |
-| pdf-20-a4-1col-academic | 8 | 0.947 | 1.000 | n/a | n/a | 11/11 | 0 | 1.000 | 0/2158 |  |
-| pdf-21-a5-1col-book | 14 | 1.000 | 0.957 | 0.000 | 1.000 | 8/12 | 1 | 0.920 | 0/2843 |  |
-| pdf-22-letter-1col-report | 11 | 1.000 | 1.000 | 0.000 | 1.000 | 8/8 | 0 | 1.000 | 0/2417 |  |
-| pdf-23-69in-1col-academic | 7 | 0.947 | 1.000 | n/a | n/a | 9/9 | 0 | 1.000 | 0/1642 |  |
-| pdf-24-a4-2col-book | 5 | 1.000 | 1.000 | 0.000 | 1.000 | 13/13 | 0 | 0.688 | 0/2705 |  |
-| pdf-25-letter-2col-report | 4 | 1.000 | 1.000 | 0.000 | 1.000 | 7/7 | 0 | 1.000 | 0/1542 |  |
+| pdf-10-a4-1col-report | 12 | 1.000 | 1.000 | 1.000 | 1.000 | 18/18 | 0 | 1.000 | 0/2631 |  |
+| pdf-11-a5-1col-academic | 17 | 1.000 | 1.000 | n/a | n/a | 17/17 | 0 | 1.000 | 0/3722 |  |
+| pdf-12-letter-1col-book | 6 | 1.000 | 1.000 | 0.800 | n/a | 6/6 | 0 | 1.000 | 0/1515 |  |
+| pdf-13-69in-1col-report | 12 | 1.000 | 1.000 | 1.000 | 1.000 | 12/12 | 0 | 1.000 | 0/2337 |  |
+| pdf-14-a4-2col-academic | 4 | 1.000 | 1.000 | n/a | n/a | 15/15 | 0 | 1.000 | 0/2564 |  |
+| pdf-15-letter-2col-book | 4 | 1.000 | 1.000 | 1.000 | 1.000 | 8/8 | 0 | 1.000 | 0/1981 |  |
+| pdf-16-a4-3col-report | 3 | 1.000 | 1.000 | n/a | 1.000 | 16/16 | 0 | 1.000 | 0/2339 |  |
+| pdf-17-58in-1col-academic | 7 | 1.000 | 1.000 | n/a | n/a | 8/8 | 0 | 1.000 | 0/1792 |  |
+| pdf-18-a3-3col-book | 2 | 1.000 | 1.000 | 1.000 | 1.000 | 13/13 | 0 | 1.000 | 0/2558 |  |
+| pdf-19-letter-3col-report | 3 | 1.000 | 1.000 | 1.000 | n/a | 11/11 | 0 | 1.000 | 0/2367 |  |
+| pdf-20-a4-1col-academic | 8 | 1.000 | 1.000 | n/a | n/a | 11/11 | 0 | 1.000 | 0/2158 |  |
+| pdf-21-a5-1col-book | 14 | 1.000 | 1.000 | 1.000 | 1.000 | 12/12 | 0 | 1.000 | 0/2843 |  |
+| pdf-22-letter-1col-report | 11 | 1.000 | 1.000 | 1.000 | 1.000 | 8/8 | 0 | 1.000 | 0/2417 |  |
+| pdf-23-69in-1col-academic | 7 | 1.000 | 1.000 | n/a | n/a | 9/9 | 0 | 1.000 | 0/1642 |  |
+| pdf-24-a4-2col-book | 5 | 1.000 | 1.000 | 0.857 | 1.000 | 13/13 | 0 | 0.688 | 0/2705 |  |
+| pdf-25-letter-2col-report | 4 | 1.000 | 1.000 | 1.000 | 1.000 | 7/7 | 0 | 1.000 | 0/1542 |  |
 | pdf-26-a4-3col-academic | 2 | 1.000 | 0.917 | n/a | n/a | 9/9 | 0 | 1.000 | 0/1599 |  |
-| pdf-27-58in-1col-book | 9 | 1.000 | 0.960 | 0.000 | 1.000 | 11/12 | 1 | 1.000 | 0/2038 |  |
-| pdf-28-a3-3col-report | 3 | 1.000 | 1.000 | 0.000 | 1.000 | 1/14 | 0 | 0.500 | 0/2855 |  |
-| pdf-29-letter-3col-academic | 4 | 0.889 | 1.000 | n/a | n/a | 9/12 | 0 | 0.900 | 1/2931 | under |
+| pdf-27-58in-1col-book | 9 | 1.000 | 1.000 | 1.000 | 1.000 | 11/12 | 0 | 1.000 | 0/2038 |  |
+| pdf-28-a3-3col-report | 3 | 1.000 | 1.000 | 1.000 | 1.000 | 14/14 | 0 | 1.000 | 0/2855 |  |
+| pdf-29-letter-3col-academic | 4 | 1.000 | 1.000 | n/a | n/a | 12/12 | 0 | 1.000 | 0/2931 |  |

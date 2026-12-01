@@ -224,16 +224,17 @@ pub fn furniture(pages: &[(&[Line], f32)]) -> HashMap<(usize, usize), BlockKind>
             // Alternating heads (book title on left pages, chapter on right
             // pages) only appear on one side: count them against that side.
             let repeats = n >= 2
-                && counts
-                    .get(&(top, furniture_key(&text)))
-                    .is_some_and(|p| {
-                        let one_side = p.iter().all(|&i| i % 2 == p[0] % 2);
-                        let need_side = ((n as f32 / 2.0) * 0.4).ceil().max(2.0) as usize;
-                        p.len() >= need || (one_side && p.len() >= need_side)
-                    });
+                && counts.get(&(top, furniture_key(&text))).is_some_and(|p| {
+                    let one_side = p.iter().all(|&i| i % 2 == p[0] % 2);
+                    let need_side = ((n as f32 / 2.0) * 0.4).ceil().max(2.0) as usize;
+                    p.len() >= need || (one_side && p.len() >= need_side)
+                });
             let key = furniture_key(&text);
             let caps = text.chars().any(|c| c.is_alphabetic())
-                && text.chars().filter(|c| c.is_alphabetic()).all(|c| c.is_uppercase());
+                && text
+                    .chars()
+                    .filter(|c| c.is_alphabetic())
+                    .all(|c| c.is_uppercase());
             let echoes_heading = n >= 2
                 && (l.size < 0.97 * median || (caps && l.size < 1.15 * median))
                 && key.chars().filter(|c| c.is_alphabetic()).count() >= 4
@@ -403,6 +404,11 @@ pub fn classify(pages: &mut [APage<'_>], fonts: &[FontInfo], body: f32) {
             .map(|b| b.g.bb)
             .collect();
         for b in p.blocks.iter_mut() {
+            if b.g.content == geom::Content::Table {
+                b.kind = BlockKind::Table;
+                b.confidence = 0.75;
+                continue;
+            }
             if !b.is_text() {
                 b.kind = BlockKind::Figure;
                 b.confidence = 0.9;

@@ -17,7 +17,7 @@
 > - `pm-pdfin` — pure-Rust PDF importer (19 tests); `pm-eval` — synthetic 62-document corpus, accuracy metrics (`docs/eval.md`), page-size matrix, fuzzing, perf budgets
 > - Manual layout: text frames with threading, shapes, image frames, move/resize, jump-over text wrap (`pm-model/src/items.rs`)
 > - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
-> - Tests: **221 passing** + 9 known-bug tests being fixed (`cargo test --workspace`).
+> - Tests: **236 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
 >
 > **Next big piece: Manuscript autopilot** (section MAN below, plan in `docs/ai-manuscript-plan.md`).
 >
@@ -133,13 +133,13 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 - [x] **IMP-10** DOCX reader: hand-formatted documents — detect fake headings (bold/large one-line paragraphs), typed list markers, tab-and-space alignment; flag for the semantic pass. — ✅ DONE: pm-import, DOCX only (not yet for ODT/RTF/HTML)
 - [x] **IMP-11** Markdown reader (headings, lists, tables, images, footnotes, code). — ✅ DONE: pm-import (pulldown-cmark)
 - [x] **IMP-12** Plain-text reader: paragraph detection from blank lines and wrapped lines; encoding detection. — ✅ DONE: pm-import (BOM/UTF-8/UTF-16/1252)
-- [x] **IMP-13** PDF reader: text runs with font, size, weight, colour and bounding boxes via PDFium. — ✅ DONE: pm-pdfin interp.rs: font, effective size, weight/italic, colour, boxes
-- [x] **IMP-14** PDF reader: group runs into lines and blocks; detect columns; first-pass reading order. — ✅ DONE: lines, blocks, x-histogram columns, banded reading order
+- [x] **IMP-13** PDF reader: text runs with font, size, weight, colour and bounding boxes via PDFium. — ✅ DONE: pm-pdfin interp.rs: font, effective size, weight/italic, colour, boxes; also rules (thin rects, stroked lines)
+- [x] **IMP-14** PDF reader: group runs into lines and blocks; detect columns; first-pass reading order. — ✅ DONE: lines (mean-baseline clustering, note marks re-attached), blocks, columns (per page, or borrowed from the document when a page is inconclusive), banded reading order
 - [x] **IMP-15** PDF reader: use the tagged structure tree when present; validate against geometry. — ✅ DONE: structure tree H1–H6/P/L/LI/Caption/Code/Table/Figure/Note, used when ≥90% tagged
 - [x] **IMP-16** PDF reader: extract images and vector figures (figures as cropped page regions when vector). — ✅ DONE: JPEG passthrough, other images → PNG, figures in reading order; vector figures skipped with warning
-- [x] **IMP-17** PDF rules: detect running headers, footers and page numbers across pages; remove from body. — ✅ DONE: repeating top/bottom bands, bare numbers, tagged artifacts, our own running heads
+- [x] **IMP-17** PDF rules: detect running headers, footers and page numbers across pages; remove from body. — ✅ DONE: repeating top/bottom bands (alternating left/right heads counted per side), bare numbers, artifacts, capital running heads echoing headings
 - [x] **IMP-18** PDF rules: join lines into paragraphs; de-hyphenate with a dictionary; join paragraphs split across pages and columns. — ✅ DONE: line joining, dictionary-checked de-hyphenation, cross-page/column joins
-- [x] **IMP-19** PDF rules: cluster font sizes and weights into heading levels; detect list markers and indentation levels. — ✅ DONE: size-histogram heading levels, list markers with levels, captions, code, footnotes by matching numbers
+- [x] **IMP-19** PDF rules: cluster font sizes and weights into heading levels; detect list markers and indentation levels. — ✅ DONE: size-ranked heading levels, bold and italic body-size headings, list markers with levels, captions, code, footnotes (stacked notes split) linked by number
 - [x] **IMP-20** PDF: detect scanned/image-only pages and tell the user OCR is needed (OCR itself is v1.0). — ✅ DONE: image-only pages reported; app shows "OCR needed"
 - [x] **IMP-21** Semantic pass: compact page description builder (block ID, text preview, box, font features, optional thumbnail). — ✅ DONE: pm-ai::describe
 - [ ] **IMP-22** Semantic pass: LLM call with JSON-schema output — role per block, reading-order fixes, caption↔figure links, footnote mark↔body links, join flags. — ◐ PARTIAL: pm-ai: roles, reading order, joins, captions, furniture done; footnote mark↔body links not in the schema yet
@@ -250,7 +250,7 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 ### Testing
 
 - [ ] **TEST-01** Evaluation corpus with ground-truth structure: 20 DOCX (clean and hand-formatted), 30 born-digital PDFs (single and multi-column, with footnotes, tables, figures), 10 Markdown/text. — ◐ PARTIAL: pm-eval generates 62 ground-truth documents (styled and hand-formatted DOCX, Markdown, text, 30 PDFs); real-world documents with permission still needed (F-10)
-- [x] **TEST-02** Import metrics tracked in CI: heading F1, list-item F1, reading-order errors, footnote-link accuracy, header/footer removal rate, text loss (must be zero). — ✅ DONE: pm-eval metrics (heading/list/table/figure F1, levels, footnote links, Kendall reading order, furniture removal, text loss) with floors in CI; baseline in docs/eval.md
+- [x] **TEST-02** Import metrics tracked in CI: heading F1, list-item F1, reading-order errors, footnote-link accuracy, header/footer removal rate, text loss (must be zero). — ✅ DONE: pm-eval metrics with raised PDF floors after the importer fixes; the 11 former known bugs are now regression tests
 - [ ] **TEST-03** Layout golden tests: fixed documents → page images compared within a pixel tolerance. — ◐ PARTIAL: headless UI tests (crates/pm-app/src/ui_tests.rs, egui_kittest) render screenshots to target/ui-shots with PM_UI_SHOTS=1; no pixel-diff golden comparison yet
 - [ ] **TEST-04** Composer unit tests against known Knuth–Plass results. — ◐ PARTIAL: composer unit tests in pm-text
 - [x] **TEST-05** Screen-vs-PDF consistency test: rasterise both and compare. — ✅ DONE: pm-pdf test renders our PDF with hayro and compares
@@ -317,7 +317,7 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 - [ ] **IMP-31** `.pub` (Publisher) import via the same route, with a fidelity warning (D12).
 - [ ] **IMP-32** Scanned PDFs and images (PNG, JPEG, TIFF): local OCR/layout model pack (PaddleOCR-VL or Docling) as an optional download; cloud OCR as an alternative.
 - [ ] **IMP-33** OCR confidence overlay and correction in the review panel.
-- [ ] **IMP-34** Table structure recognition for PDF tables (ruled and unruled), including spans; flag multi-page tables for joining.
+- [ ] **IMP-34** Table structure recognition for PDF tables (ruled and unruled), including spans; flag multi-page tables for joining. — ◐ PARTIAL: ruled tables from born-digital PDFs (rows between rules, columns from empty x-ranges, header row) — table F1 0.965 on the corpus; unruled tables, spans and multi-page joins not yet
 - [ ] **IMP-35** Multi-story documents: detect sidebars, pull quotes and boxed text as separate stories.
 - [ ] **IMP-36** Magazine and multi-column reading-order repair, with article segmentation.
 - [ ] **IMP-37** Equations: recognise and keep as MathML/LaTeX objects.

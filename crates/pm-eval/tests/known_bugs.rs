@@ -45,7 +45,6 @@ fn one_paragraph(text: &str) -> Document {
 /// so a long word (a German compound, a run-together URL slug, or the output of
 /// the PDF line-interleaving bug below) crashes layout and the app.
 #[test]
-#[ignore]
 fn layout_survives_a_word_longer_than_45_bytes() {
     let word = "Pneumonoultramicroscopicsilicovolcanoconiosisxyz"; // 48 letters
     let d = one_paragraph(&format!("A short sentence with {word} in it."));
@@ -59,7 +58,6 @@ fn layout_survives_a_word_longer_than_45_bytes() {
 /// line before ("bar-" + "rel," stays "bar" "rel"), leaves a stray "8"
 /// paragraph and the footnote unlinked. pdf-05 page 4, first paragraph.
 #[test]
-#[ignore]
 fn footnote_mark_at_line_end_stays_in_its_paragraph() {
     for name in [
         "pdf-05-letter-2col-academic",
@@ -91,7 +89,6 @@ fn footnote_mark_at_line_end_stays_in_its_paragraph() {
 /// column 1, lines at baselines 83.0 and 93.3, 7 pt type) and in code blocks
 /// of pdf-06 ("hpeuisghh" = "push" + "height").
 #[test]
-#[ignore]
 fn consecutive_lines_are_not_interleaved() {
     let (s, d) = imported("pdf-16-a4-3col-report");
     let phrase = "so the modest bridge of the meadow marks the method into the kitchen";
@@ -112,7 +109,6 @@ fn consecutive_lines_are_not_interleaved() {
 /// becomes a note, the others' marks stay in its text and their references
 /// are left unlinked. pdf-03 (6 × 9 in, Book) page 3: 14 notes → 6.
 #[test]
-#[ignore]
 fn stacked_footnotes_are_split_into_notes() {
     for (name, n) in [("pdf-03-69in-1col-book", 14), ("pdf-28-a3-3col-report", 14)] {
         let (s, d) = imported(name);
@@ -127,7 +123,6 @@ fn stacked_footnotes_are_split_into_notes() {
 /// body four times and splits the paragraph that runs over the page turn, so
 /// "type-" / "face" is not re-joined (the word "typeface" is lost).
 #[test]
-#[ignore]
 fn verso_running_heads_are_removed() {
     let (s, d) = imported("pdf-00-a4-1col-book");
     assert_eq!(s.truth.meta.title, "Compass and Tower");
@@ -145,7 +140,6 @@ fn verso_running_heads_are_removed() {
 /// as body, lines of columns 1 and 2 are interleaved by height, and second
 /// lines of footnotes become body blocks.
 #[test]
-#[ignore]
 fn partly_filled_last_page_keeps_its_columns() {
     let s = sample("pdf-16-a4-3col-report");
     let pages = pm_pdfin::extract(&s.bytes).expect("extract");
@@ -164,7 +158,6 @@ fn partly_filled_last_page_keeps_its_columns() {
 /// own line) are joined to the following paragraph ("Cover and Evidence The
 /// language collects …"). pdf-02 and every Academic PDF.
 #[test]
-#[ignore]
 fn italic_run_in_headings_are_not_merged_into_the_paragraph() {
     let (s, d) = imported("pdf-02-letter-1col-academic");
     assert!(s.truth.stories[0]
@@ -180,7 +173,6 @@ fn italic_run_in_headings_are_not_merged_into_the_paragraph() {
 /// pm-pdfin has no table detection: every table comes back as one paragraph
 /// per cell or row (no text is lost). Feature gap, IMP-16.
 #[test]
-#[ignore]
 fn pdf_tables_are_detected() {
     let (_, d) = imported("pdf-00-a4-1col-book");
     assert!(d.stories[0].blocks.iter().any(|b| b.role == Role::Table));
@@ -192,7 +184,6 @@ fn pdf_tables_are_detected() {
 /// heading outranks them. text-00: "VOLUME AND LANGUAGE" (under a `---`
 /// heading) becomes Heading(1).
 #[test]
-#[ignore]
 fn capitals_headings_rank_below_underlined_ones() {
     let (s, d) = imported("text-00");
     assert!(s.truth.stories[0]
@@ -211,7 +202,6 @@ fn capitals_headings_rank_below_underlined_ones() {
 /// order, so exporting the same layout twice gives different bytes
 /// (no reproducible output; byte-level golden tests impossible).
 #[test]
-#[ignore]
 fn pdf_export_is_deterministic() {
     let s = sample("pdf-04-a4-2col-report");
     let (book, _) = fonts();
@@ -280,7 +270,6 @@ fn import_tiny(bytes: &[u8]) -> Result<Document, String> {
 /// guard turns that into "the PDF could not be read (malformed file)", so the
 /// whole document fails to import.
 #[test]
-#[ignore]
 fn dehyphenation_survives_long_joined_words() {
     let ok = tiny_pdf(&[
         "The first line of a short paragraph ends with a hyphen-",

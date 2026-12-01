@@ -121,6 +121,15 @@ pub fn build(
         for b in &p.blocks {
             match b.kind {
                 BlockKind::Footnote => continue,
+                BlockKind::Table => {
+                    let Some(t) = &b.table else {
+                        continue;
+                    };
+                    let mut tb = Block::new(BlockId(doc.fresh()), Role::Table, Vec::new());
+                    tb.table = Some(Box::new(t.clone()));
+                    tb.prov = Some(prov(p, b, &a));
+                    blocks.push(tb);
+                }
                 BlockKind::Figure => {
                     let Content::Image(k) = b.g.content else {
                         continue;

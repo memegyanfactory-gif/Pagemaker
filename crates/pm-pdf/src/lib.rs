@@ -958,7 +958,11 @@ fn write(
     let doc_id = {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         opts.title.hash(&mut h);
-        timestamp.hash(&mut h);
+        // The time only enters the ID when dates are written, so undated
+        // exports stay byte-identical.
+        if dated {
+            timestamp.hash(&mut h);
+        }
         pages.len().hash(&mut h);
         let a = Hasher::finish(&h);
         "pm-file-id".hash(&mut h);

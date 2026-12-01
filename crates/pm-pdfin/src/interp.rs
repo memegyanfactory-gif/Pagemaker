@@ -73,6 +73,9 @@ pub struct PageContent<'a> {
     pub fonts: Vec<FontInfo>,
     /// Path segments painted (a rough measure of vector artwork).
     pub path_segments: usize,
+    /// Thin filled rectangles and stroked straight lines: x, y (top-left),
+    /// width, height in page points (table rules, IMP-34).
+    pub rules: Vec<[f32; 4]>,
 }
 
 #[derive(Clone)]
@@ -223,6 +226,12 @@ impl<'a> Interp<'a> {
         let mut stack: Vec<GState<'a>> = Vec::new();
         let mut tm = Affine::IDENTITY;
         let mut tlm = Affine::IDENTITY;
+        // Current path, for rule detection: rectangles and straight segments
+        // in page space, plus the line width.
+        let mut path_rects: Vec<[f32; 4]> = Vec::new();
+        let mut path_segs: Vec<(Point, Point)> = Vec::new();
+        let mut path_pt: Option<Point> = None;
+        let mut line_w = 1.0f64;
         let mut ops = TypedIter::new(data);
         let mc_base = run.mc.len();
         while let Some(op) = ops.next() {
@@ -264,12 +273,71 @@ impl<'a> Interp<'a> {
                     gs.fill = comps(&v).unwrap_or(gs.fill);
                 }
                 TypedInstruction::ColorSpaceNonStroke(_) => gs.fill = [0, 0, 0],
-                TypedInstruction::MoveTo(_)
-                | TypedInstruction::LineTo(_)
-                | TypedInstruction::CubicTo(_)
+                TypedInstruction::RectPath(r) => {
+                    run.out.path_segments += 1;
+                    let m = gs.ctm
+                        * Affine::new([
+                            r.2.as_f64(),
+                            0.0,
+                            0.0,
+                            r.3.as_f64(),
+                            r.0.as_f64(),
+                            r.1.as_f64(),
+                        ]);
+                    path_rects.push(unit_square_bbox(m));
+                }
+                TypedInstruction::MoveTo(p) => {
+                    run.out.path_segments += 1;
+                    path_pt = Some(gs.ctm * Point::new(p.0.as_f64(), p.1.as_f64()));
+                }
+                TypedInstruction::LineTo(p) => {
+                    run.out.path_segments += 1;
+                    let q = gs.ctm * Point::new(p.0.as_f64(), p.1.as_f64());
+                    if let Some(a) = path_pt {
+                        path_segs.push((a, q));
+                    }
+                    path_pt = Some(q);
+                }
+                TypedInstruction::LineWidth(w) => line_w = w.0.as_f64(),
+                TypedInstruction::CubicTo(_)
                 | TypedInstruction::CubicStartTo(_)
-                | TypedInstruction::CubicEndTo(_)
-                | TypedInstruction::RectPath(_) => run.out.path_segments += 1,
+                | TypedInstruction::CubicEndTo(_) => {
+                    run.out.path_segments += 1;
+                    // Curves are not rules.
+                    path_segs.clear();
+                    path_rects.clear();
+                }
+                TypedInstruction::FillPathNonZero(_)
+                | TypedInstruction::FillPathNonZeroCompatibility(_)
+                | TypedInstruction::FillPathEvenOdd(_) => {
+                    for r in path_rects.drain(..) {
+                        if (r[3] <= 2.5 && r[2] >= 20.0) || (r[2] <= 2.5 && r[3] >= 20.0) {
+                            run.out.rules.push(r);
+                        }
+                    }
+                    path_segs.clear();
+                    path_pt = None;
+                }
+                TypedInstruction::StrokePath(_) | TypedInstruction::CloseAndStrokePath(_) => {
+                    let scale = (gs.ctm.as_coeffs()[0].abs()).max(1e-6);
+                    let t = (line_w * scale).max(0.1) as f32;
+                    for (a, b) in path_segs.drain(..) {
+                        let (dx, dy) = ((b.x - a.x).abs(), (b.y - a.y).abs());
+                        if dy < 0.5 && dx >= 20.0 {
+                            let x = a.x.min(b.x) as f32;
+                            run.out.rules.push([x, a.y as f32 - t / 2.0, dx as f32, t]);
+                        }
+                    }
+                    path_rects.clear();
+                    path_pt = None;
+                }
+                TypedInstruction::EndPath(_)
+                | TypedInstruction::FillAndStrokeNonZero(_)
+                | TypedInstruction::CloseFillAndStrokeNonZero(_) => {
+                    path_rects.clear();
+                    path_segs.clear();
+                    path_pt = None;
+                }
                 TypedInstruction::BeginText(_) => {
                     tm = Affine::IDENTITY;
                     tlm = Affine::IDENTITY;
