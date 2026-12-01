@@ -480,7 +480,8 @@ fn attach_note_marks(mut lines: Vec<Line>) -> Vec<Line> {
                     && l.dir == mdir
                     && l.size > ms * 1.15
                     && (l.v - mv).abs() <= 0.6 * l.size
-                    && (mx0 - l.bb[2]).abs() <= 1.0 * l.size
+                    && mx0 >= l.bb[0] - 1.0 * l.size
+                    && mx0 <= l.bb[2] + 1.0 * l.size
             })
             .min_by(|a, b| (a.1.v - mv).abs().total_cmp(&(b.1.v - mv).abs()))
             .map(|(j, _)| j);
@@ -492,7 +493,8 @@ fn attach_note_marks(mut lines: Vec<Line>) -> Vec<Line> {
                 let words = std::mem::take(&mut lines[j].words);
                 let dir = lines[j].dir;
                 let mut words = words;
-                words.push(w);
+                let at = words.iter().position(|x| x.bb[0] > w.bb[0]).unwrap_or(words.len());
+                words.insert(at, w);
                 let col = lines[j].col;
                 let mut l = finish_line(words, dir);
                 l.col = col;
@@ -690,6 +692,14 @@ pub fn column_of(bb: [f32; 4], gutters: &[(f32, f32)]) -> Option<usize> {
     Some(col)
 }
 
+/// A line opening with a bare number of up to three digits followed by text.
+fn starts_with_number(l: &Line) -> bool {
+    l.words.len() > 1 && {
+        let t = l.words[0].text.trim_end_matches(['.', ')']);
+        !t.is_empty() && t.len() <= 3 && t.chars().all(|c| c.is_ascii_digit())
+    }
+}
+
 fn starts_with_marker(l: &Line) -> bool {
     let t = l.text();
     crate::rules::list_marker(&t).is_some()
@@ -800,6 +810,11 @@ fn joins(cur: &[Line], l: &Line) -> bool {
     }
     // So does a superscript mark at the start of a line (the next footnote).
     if l.words.len() > 1 && l.words[0].sup {
+        return false;
+    }
+    // Stacked notes: a block that began with a bare number ("1 Text…") ends
+    // where the next line begins with a bare number ("2 Text…").
+    if starts_with_number(&cur[0]) && starts_with_number(l) {
         return false;
     }
     let first = &cur[0];
