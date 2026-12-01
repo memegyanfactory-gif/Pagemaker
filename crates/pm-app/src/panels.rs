@@ -832,7 +832,9 @@ impl App {
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
         let pal = *self.palette();
         if let Some(mut d) = self.typeset.clone() {
-            let packs = pm_model::stylepack::builtin_packs();
+            let packs = self.all_packs();
+            let mut save: Option<(pm_model::stylepack::StylePack, bool)> = None;
+            let mut load = false;
             let mut open = true;
             let mut go = false;
             egui::Window::new("Typeset this manuscript")
@@ -842,72 +844,113 @@ impl App {
                 .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
                 .show(ctx, |ui| {
                     ui.set_width(460.0);
-                    hint(ui, "Pick a house style. Chapters, scene breaks, front and back matter and notes to the editor are detected automatically; everything is one undo step.", &pal);
-                    ui.add_space(8.0);
-                    egui::Grid::new("packs").num_columns(2).spacing(vec2(8.0, 8.0)).show(ui, |ui| {
-                        for (i, p) in packs.iter().enumerate() {
-                            let on = d.pack == i;
-                            let (r, resp) = ui.allocate_exact_size(vec2(222.0, 58.0), Sense::click());
-                            ui.painter().rect_filled(r, CornerRadius::same(8), if on { pal.accent_soft } else if resp.hovered() { pal.hover } else { pal.field });
-                            if on {
-                                ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pal.accent), StrokeKind::Inside);
-                            }
-                            ui.painter().text(r.left_top() + vec2(10.0, 9.0), Align2::LEFT_TOP, &p.name, theme::medium(12.0), if on { pal.accent } else { pal.text });
-                            let sum = pm_model::stylepack::summary(p);
-                            ui.painter().text(r.left_top() + vec2(10.0, 30.0), Align2::LEFT_TOP, sum.chars().take(42).collect::<String>(), egui::FontId::proportional(10.0), pal.muted);
-                            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &p.name));
-                            let resp = resp.on_hover_text(&p.description);
-                            if resp.clicked() {
-                                d.pack = i;
-                            }
-                            if i % 2 == 1 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Trim");
-                        let label = d.trim.clone().unwrap_or_else(|| packs[d.pack].trim.clone().unwrap_or_else(|| "Current size".into()));
-                        egui::ComboBox::from_id_salt("typeset-trim").selected_text(label).show_ui(ui, |ui| {
-                            if ui.selectable_label(d.trim.is_none(), "Style's own").clicked() {
-                                d.trim = None;
-                            }
-                            for t in ["5 × 8 in", "5.25 × 8 in", "5.5 × 8.5 in", "6 × 9 in", "8 × 10 in", "A5", "A4", "Letter"] {
-                                if ui.selectable_label(d.trim.as_deref() == Some(t), t).clicked() {
-                                    d.trim = Some(t.to_string());
+                    let max_h = (ctx.content_rect().height() * 0.55).max(220.0);
+                    egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                        hint(ui, "Pick a house style. Chapters, scene breaks, front and back matter and notes to the editor are detected automatically; everything is one undo step.", &pal);
+                        ui.add_space(8.0);
+                        egui::Grid::new("packs").num_columns(2).spacing(vec2(8.0, 8.0)).show(ui, |ui| {
+                            for (i, p) in packs.iter().enumerate() {
+                                let on = d.pack == i;
+                                let (r, resp) = ui.allocate_exact_size(vec2(222.0, 58.0), Sense::click());
+                                ui.painter().rect_filled(r, CornerRadius::same(8), if on { pal.accent_soft } else if resp.hovered() { pal.hover } else { pal.field });
+                                if on {
+                                    ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pal.accent), StrokeKind::Inside);
+                                }
+                                ui.painter().text(r.left_top() + vec2(10.0, 9.0), Align2::LEFT_TOP, &p.name, theme::medium(12.0), if on { pal.accent } else { pal.text });
+                                let sum = pm_model::stylepack::summary(p);
+                                ui.painter().text(r.left_top() + vec2(10.0, 30.0), Align2::LEFT_TOP, sum.chars().take(42).collect::<String>(), egui::FontId::proportional(10.0), pal.muted);
+                                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &p.name));
+                                let resp = resp.on_hover_text(&p.description);
+                                if resp.clicked() {
+                                    d.pack = i;
+                                    d.custom = None;
+                                }
+                                if i % 2 == 1 {
+                                    ui.end_row();
                                 }
                             }
                         });
-                    });
-                    ui.checkbox(&mut d.smart_quotes, "Curly quotes, proper dashes and ellipses");
-                    ui.checkbox(&mut d.contents, "Table of contents with live page numbers");
-                    let ai_on = self.ai.is_configured();
-                    ui.add_enabled_ui(ai_on, |ui| {
-                        ui.checkbox(&mut d.understand, "AI: mark foreign words, titles, thoughts and terms; suggest glosses")
-                            .on_hover_text("Claude reads the text chapter by chapter. It only labels words; it never changes them. Glosses wait for your review.");
-                        ui.checkbox(&mut d.research, "AI: research how this kind of book is set (web search)");
-                        if d.research {
-                            ui.horizontal(|ui| {
-                                ui.label("Kind of book");
-                                ui.add(egui::TextEdit::singleline(&mut d.topic).hint_text("e.g. cosy mystery, YA fantasy").desired_width(240.0));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Trim");
+                            let label = d.trim.clone().unwrap_or_else(|| packs[d.pack].trim.clone().unwrap_or_else(|| "Current size".into()));
+                            egui::ComboBox::from_id_salt("typeset-trim").selected_text(label).show_ui(ui, |ui| {
+                                if ui.selectable_label(d.trim.is_none(), "Style's own").clicked() {
+                                    d.trim = None;
+                                }
+                                for t in ["5 × 8 in", "5.25 × 8 in", "5.5 × 8.5 in", "6 × 9 in", "8 × 10 in", "A5", "A4", "Letter"] {
+                                    if ui.selectable_label(d.trim.as_deref() == Some(t), t).clicked() {
+                                        d.trim = Some(t.to_string());
+                                    }
+                                }
                             });
+                        });
+                        ui.checkbox(&mut d.smart_quotes, "Curly quotes, proper dashes and ellipses");
+                        ui.checkbox(&mut d.contents, "Table of contents with live page numbers");
+                        ui.horizontal(|ui| {
+                            let label = if d.editing { "Hide style editor" } else { "Edit style…" };
+                            if small_button(ui, label, &pal).clicked() {
+                                d.editing = !d.editing;
+                                if d.editing && d.custom.is_none() {
+                                    d.custom = Some(packs[d.pack.min(packs.len() - 1)].clone());
+                                }
+                            }
+                            if small_button(ui, "Load style…", &pal).clicked() {
+                                load = true;
+                            }
+                            if let Some(c) = &d.custom {
+                                hint(ui, &format!("Using: {}", c.name), &pal);
+                            }
+                        });
+                        if d.editing {
+                            if let Some(c) = d.custom.as_mut() {
+                                pack_editor(ui, c, &pal);
+                                ui.horizontal(|ui| {
+                                    if small_button(ui, "Save to my styles", &pal).clicked() {
+                                        save = Some((c.clone(), false));
+                                    }
+                                    if small_button(ui, "Export…", &pal).clicked() {
+                                        save = Some((c.clone(), true));
+                                    }
+                                });
+                            }
+                        }
+                        let ai_on = self.ai.is_configured();
+                        ui.add_enabled_ui(ai_on, |ui| {
+                            ui.checkbox(&mut d.understand, "AI: mark foreign words, titles, thoughts and terms; suggest glosses")
+                                .on_hover_text("Claude reads the text chapter by chapter. It only labels words; it never changes them. Glosses wait for your review.");
+                            ui.checkbox(&mut d.research, "AI: research how this kind of book is set (web search)");
+                            if d.research {
+                                ui.horizontal(|ui| {
+                                    ui.label("Kind of book");
+                                    ui.add(egui::TextEdit::singleline(&mut d.topic).hint_text("e.g. cosy mystery, YA fantasy").desired_width(240.0));
+                                });
+                            }
+                        });
+                        if !ai_on {
+                            hint(ui, "Add a Claude API key in the AI tab to use the AI options.", &pal);
+                        } else if d.understand {
+                            let (n, _, usd) = pm_ai::manuscript::estimate(&self.doc, &self.ai);
+                            hint(ui, &format!("Reading: about {n} request(s), roughly ${usd:.2}"), &pal);
                         }
                     });
-                    if !ai_on {
-                        hint(ui, "Add a Claude API key in the AI tab to use the AI options.", &pal);
-                    } else if d.understand {
-                        let (n, _, usd) = pm_ai::manuscript::estimate(&self.doc, &self.ai);
-                        hint(ui, &format!("Reading: about {n} request(s), roughly ${usd:.2}"), &pal);
-                    }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if primary_button(ui, "Typeset", &pal).clicked() {
                             go = true;
                         }
-                        hint(ui, &packs[d.pack].description.chars().take(80).collect::<String>(), &pal);
+                        hint(ui, &packs[d.pack.min(packs.len() - 1)].description.chars().take(80).collect::<String>(), &pal);
                     });
                 });
+            if let Some((p, export)) = save {
+                self.save_pack(&p, export);
+            }
+            if load {
+                if let Some(p) = self.load_pack_file() {
+                    d.custom = Some(p);
+                    d.editing = true;
+                }
+            }
             if go {
                 self.typeset = None;
                 self.run_typeset(&d);
@@ -1000,4 +1043,119 @@ impl App {
             }
         }
     }
+}
+
+/// Every rule of a house style, editable (MAN-22).
+fn pack_editor(ui: &mut egui::Ui, c: &mut pm_model::stylepack::StylePack, pal: &theme::Palette) {
+    use pm_model::doc::Align;
+    egui::Frame::new()
+        .fill(pal.field)
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::Grid::new("pack-editor")
+                .num_columns(2)
+                .spacing(vec2(10.0, 6.0))
+                .show(ui, |ui| {
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(&mut c.name).desired_width(220.0));
+                    ui.end_row();
+                    ui.label("Chapters");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut c.chapter_recto, "start on right-hand pages");
+                        egui::ComboBox::from_id_salt("pack-align")
+                            .selected_text(if c.chapter_align == Align::Left {
+                                "Left"
+                            } else {
+                                "Centred"
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut c.chapter_align, Align::Center, "Centred");
+                                ui.selectable_value(&mut c.chapter_align, Align::Left, "Left");
+                            });
+                    });
+                    ui.end_row();
+                    ui.label("Sink");
+                    let mut pct = (c.chapter_sink * 100.0).round() as i32;
+                    if ui
+                        .add(egui::Slider::new(&mut pct, 0..=60).suffix("% of page"))
+                        .changed()
+                    {
+                        c.chapter_sink = pct as f64 / 100.0;
+                    }
+                    ui.end_row();
+                    ui.label("Drop cap");
+                    ui.add(
+                        egui::DragValue::new(&mut c.drop_cap_lines)
+                            .range(0..=4)
+                            .suffix(" lines"),
+                    );
+                    ui.end_row();
+                    ui.label("Small-caps lead-in");
+                    ui.add(
+                        egui::DragValue::new(&mut c.lead_in_words)
+                            .range(0..=8)
+                            .suffix(" words"),
+                    );
+                    ui.end_row();
+                    ui.label("Scene break");
+                    ui.add(egui::TextEdit::singleline(&mut c.scene_break).desired_width(120.0));
+                    ui.end_row();
+                    ui.label("Body");
+                    ui.horizontal(|ui| {
+                        let mut justify = c.body_align == Align::Justify;
+                        if ui.checkbox(&mut justify, "justified").changed() {
+                            c.body_align = if justify { Align::Justify } else { Align::Left };
+                        }
+                        ui.checkbox(&mut c.indent_paragraphs, "indented paragraphs");
+                    });
+                    ui.end_row();
+                    ui.label("Front matter");
+                    ui.checkbox(&mut c.front_roman, "roman page numbers (i, ii, iii)");
+                    ui.end_row();
+                    for kind in ["Foreign", "Title", "Term", "Thought"] {
+                        ui.label(kind);
+                        let i = match c.inline.iter().position(|s| s.name == kind) {
+                            Some(i) => i,
+                            None => {
+                                c.inline.push(pm_model::doc::CharStyle {
+                                    name: kind.into(),
+                                    ..Default::default()
+                                });
+                                c.inline.len() - 1
+                            }
+                        };
+                        let st = &mut c.inline[i];
+                        let current = if st.small_caps == Some(true) {
+                            "Small caps"
+                        } else if st.bold == Some(true) {
+                            "Bold"
+                        } else if st.italic == Some(true) {
+                            "Italic"
+                        } else {
+                            "Roman"
+                        };
+                        egui::ComboBox::from_id_salt(("pack-inline", kind))
+                            .selected_text(current)
+                            .show_ui(ui, |ui| {
+                                for opt in ["Italic", "Roman", "Small caps", "Bold"] {
+                                    if ui.selectable_label(current == opt, opt).clicked() {
+                                        st.italic = Some(opt == "Italic");
+                                        st.small_caps = (opt == "Small caps").then_some(true);
+                                        st.bold = (opt == "Bold").then_some(true);
+                                    }
+                                }
+                            });
+                        ui.end_row();
+                    }
+                });
+            if !c.sources.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Sources").small().strong());
+                for s in &c.sources {
+                    ui.hyperlink_to(RichText::new(s).small(), s);
+                }
+            }
+        });
 }

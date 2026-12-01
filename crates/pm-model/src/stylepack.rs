@@ -264,6 +264,50 @@ pub fn builtin_packs() -> Vec<StylePack> {
     ]
 }
 
+/// File extension for saved style packs (MAN-22).
+pub const PACK_EXTENSION: &str = "pmstyle";
+
+#[derive(Serialize, Deserialize)]
+struct PackFile {
+    format: String,
+    version: u32,
+    pack: StylePack,
+}
+
+/// Serialise a pack to the `.pmstyle` JSON format.
+pub fn pack_to_json(p: &StylePack) -> String {
+    serde_json::to_string_pretty(&PackFile {
+        format: "pagemaker-style".into(),
+        version: 1,
+        pack: p.clone(),
+    })
+    .unwrap_or_default()
+}
+
+/// Read a `.pmstyle` file (or a bare pack). Invalid values are clamped.
+pub fn pack_from_json(s: &str) -> Result<StylePack, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(s).map_err(|e| format!("not a style file: {e}"))?;
+    let inner = if v.get("pack").is_some() {
+        v["pack"].clone()
+    } else {
+        v
+    };
+    let mut p: StylePack =
+        serde_json::from_value(inner).map_err(|e| format!("not a style file: {e}"))?;
+    if p.name.trim().is_empty() {
+        p.name = "Custom style".into();
+    }
+    p.chapter_level = p.chapter_level.clamp(1, 6);
+    p.chapter_sink = p.chapter_sink.clamp(0.0, 0.6);
+    p.drop_cap_lines = p.drop_cap_lines.min(5);
+    p.lead_in_words = p.lead_in_words.min(12);
+    if p.trim.as_deref().is_some_and(|t| find_preset(t).is_none()) {
+        p.trim = None;
+    }
+    Ok(p)
+}
+
 /// One-line summary of what a pack will do, for the Typeset sheet.
 pub fn summary(p: &StylePack) -> String {
     let mut v = vec![p.trim.clone().unwrap_or_else(|| "current size".into())];
@@ -750,5 +794,23 @@ mod backmatter_tests {
         let texts: Vec<String> = d.stories[0].blocks.iter().map(|b| b.text()).collect();
         assert_eq!(texts.iter().filter(|t| *t == "Glossary").count(), 1);
         assert!(texts.last().unwrap().starts_with("kist"));
+    }
+}
+
+#[cfg(test)]
+mod pack_file_tests {
+    use super::*;
+
+    #[test]
+    fn pmstyle_round_trips_and_clamps() {
+        for p in builtin_packs() {
+            let back = pack_from_json(&pack_to_json(&p)).unwrap();
+            assert_eq!(back, p);
+        }
+        let bad = r#"{"name":"","chapter_sink":9,"drop_cap_lines":40,"trim":"Moon"}"#;
+        let p = pack_from_json(bad).unwrap();
+        assert_eq!(p.name, "Custom style");
+        assert!(p.chapter_sink <= 0.6 && p.drop_cap_lines <= 5 && p.trim.is_none());
+        assert!(pack_from_json("not json").is_err());
     }
 }

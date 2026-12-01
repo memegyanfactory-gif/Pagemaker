@@ -698,3 +698,33 @@ fn ai_reading_applies_styles_and_glosses() {
         .iter()
         .any(|r| r.note.is_some()));
 }
+
+#[test]
+fn style_editor_changes_the_typeset_result() {
+    let mut h = harness();
+    open_sample(&mut h);
+    let mut text = String::new();
+    for c in ["One", "Two", "Three"] {
+        text.push_str(&format!("Chapter {c}\n\nIt was late and the lamps were lit along the quay.\n\n* * *\n\nMorning.\n\n"));
+    }
+    h.state_mut()
+        .import_bytes(text.into_bytes(), std::path::PathBuf::from("edit.txt"));
+    wait_for_job(&mut h);
+    h.run_steps(4);
+    h.get_by_label("Edit style…").click();
+    h.run_steps(4);
+    {
+        let d = h.state_mut().typeset.as_mut().expect("sheet open");
+        assert!(d.editing);
+        let c = d.custom.as_mut().expect("editable copy");
+        c.scene_break = "~".into();
+        c.drop_cap_lines = 0;
+    }
+    h.run_steps(2);
+    shot(&mut h, "24-style-editor");
+    h.get_by_label("Typeset").click();
+    h.run_steps(6);
+    let app = h.state();
+    assert_eq!(app.doc.scene_break, "~");
+    assert_eq!(app.doc.styles.headings[0].drop_cap_lines, 0);
+}

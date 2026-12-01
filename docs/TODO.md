@@ -17,7 +17,7 @@
 > - `pm-pdfin` — pure-Rust PDF importer (19 tests); `pm-eval` — synthetic 62-document corpus, accuracy metrics (`docs/eval.md`), page-size matrix, fuzzing, perf budgets
 > - Manual layout: text frames with threading, shapes, image frames, move/resize, jump-over text wrap (`pm-model/src/items.rs`)
 > - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
-> - Tests: **255 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
+> - Tests: **257 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
 >
 > **Manuscript autopilot in progress** (section MAN below, plan in `docs/ai-manuscript-plan.md`): offline part done (Typeset sheet, 10 house styles, rule-based detection, chapter openers, sections) and the AI part is wired: `pm-ai/src/manuscript.rs` labels inline meaning (foreign words, titles, terms, thoughts, emphasis) as character styles, suggests glosses reviewed in the Design tab (accepted = footnote), and researches a genre's conventions online with web search. Next: block semantics (MAN-12), consistency (MAN-16), pack editor (MAN-22), notes policy (MAN-24), canvas suggestion marks (MAN-52), glossary/TOC (MAN-31..34).
 >
@@ -284,7 +284,7 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 **Style**
 - [x] **MAN-20** Ten built-in style packs (listed above), with tests that each lays out the sample manuscripts cleanly at its trim sizes. — ✅ DONE: 10 built-in packs: Trade fiction, Literary fiction, Memoir, Non-fiction, Academic, Report, Poetry, Children's, Cookbook, Newsletter
 - [x] **MAN-21** "Research online": web-search-backed pack builder (Claude web search tool) returning rules plus citations; injection-safe prompt; cost cap. — ✅ DONE: research_style_pack: Opus 5.5 with web_search_20260209 (max 5 searches), pause_turn handled, JSON answer validated value by value onto a base pack, cited URLs kept in pack.sources and shown in the report; topic and web pages treated as data. Typeset sheet option "research how this kind of book is set"
-- [ ] **MAN-22** Pack editor UI: every rule with its source; save and load packs (`.pmstyle`).
+- [x] **MAN-22** Pack editor UI: every rule with its source; save and load packs (`.pmstyle`). — ✅ DONE: Typeset sheet "Edit style…": every rule (chapters, sink, drop cap, lead-in, ornament, body, front matter, how foreign words/titles/terms/thoughts are set) plus the research sources; "Save to my styles" (data folder styles/*.pmstyle, listed after the built-ins), Export…, Load style…; `.pmstyle` is versioned JSON, values clamped on load
 - [ ] **MAN-23** Genre and trim auto-suggestion from the manuscript profile (extends AI-04). — ◐ PARTIAL: rules pick the default pack (chapters/scene breaks → Trade fiction, many notes → Non-fiction, tables → Report); AI version not yet
 - [ ] **MAN-24** Notes policy: footnotes, chapter endnotes, book endnotes or glossary, switchable after the fact. — ◐ PARTIAL: glosses go to footnotes (one by one or all) or to a back-of-book glossary; endnotes are laid out under "Notes". No after-the-fact switch between footnotes and endnotes yet
 

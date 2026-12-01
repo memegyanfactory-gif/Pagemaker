@@ -103,6 +103,32 @@ pub struct TypesetDialog {
     pub custom: Option<pm_model::stylepack::StylePack>,
     /// Generate a table of contents (MAN-32).
     pub contents: bool,
+    /// The style editor is open (MAN-22).
+    pub editing: bool,
+}
+
+/// Folder of saved house styles.
+pub(crate) fn styles_dir() -> PathBuf {
+    settings::data_dir().join("styles")
+}
+
+fn load_user_packs() -> Vec<pm_model::stylepack::StylePack> {
+    let mut v = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(styles_dir()) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some(pm_model::stylepack::PACK_EXTENSION) {
+                if let Ok(pack) = std::fs::read_to_string(&p)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| pm_model::stylepack::pack_from_json(&s))
+                {
+                    v.push(pack);
+                }
+            }
+        }
+    }
+    v.sort_by(|a, b| a.name.cmp(&b.name));
+    v
 }
 
 /// PDF export dialog state (EXP-05 presets).
@@ -176,6 +202,8 @@ pub struct App {
     pub(crate) glosses: Vec<pm_ai::manuscript::Gloss>,
     /// Words written more than one way (MAN-16).
     pub(crate) variants: Vec<pm_import::consistency::Variant>,
+    /// Saved house styles (data folder `styles/*.pmstyle`, MAN-22).
+    pub(crate) user_packs: Vec<pm_model::stylepack::StylePack>,
     /// Installed font families, scanned on a worker thread at start-up.
     pub(crate) system_fonts: Arc<Mutex<Option<Vec<String>>>>,
     pub(crate) missing_fonts: Vec<String>,
@@ -285,6 +313,11 @@ impl App {
             manuscript_report: Vec::new(),
             glosses: Vec::new(),
             variants: Vec::new(),
+            user_packs: if persistent {
+                load_user_packs()
+            } else {
+                Vec::new()
+            },
             system_fonts: {
                 let slot = Arc::new(Mutex::new(None));
                 let s2 = slot.clone();
@@ -1913,7 +1946,7 @@ impl App {
             Some(f) => f.clone(),
             None => pm_import::manuscript::detect(&self.doc).1,
         };
-        let packs = pm_model::stylepack::builtin_packs();
+        let packs = self.all_packs();
         let name = if found.chapters + found.parts >= 2 || found.scene_breaks > 0 {
             if self.doc.notes.len() > 5 {
                 "Non-fiction"
@@ -1939,6 +1972,7 @@ impl App {
             topic: String::new(),
             custom: None,
             contents: found.chapters + found.parts >= 3,
+            editing: false,
         });
     }
 
@@ -1952,7 +1986,10 @@ impl App {
         }
         let mut pack = match &d.custom {
             Some(p) => p.clone(),
-            None => pm_model::stylepack::builtin_packs()[d.pack.min(9)].clone(),
+            None => {
+                let all = self.all_packs();
+                all[d.pack.min(all.len() - 1)].clone()
+            }
         };
         if d.trim.is_some() {
             pack.trim = d.trim.clone();
@@ -2043,7 +2080,8 @@ impl App {
         }
         let cfg = self.ai.clone();
         let spend = self.spend.clone();
-        let base = pm_model::stylepack::builtin_packs()[d.pack.min(9)].clone();
+        let all = self.all_packs();
+        let base = all[d.pack.min(all.len() - 1)].clone();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let (result, spend) = match pm_ai::connect(&cfg, spend.clone()) {
@@ -2175,6 +2213,67 @@ impl App {
         let cmd = pm_import::consistency::unify(&self.doc, &v, &keep);
         self.apply("Consistent spelling", cmd);
         self.notify(format!("\u{201c}{keep}\u{201d} used throughout"));
+    }
+
+    /// Built-in house styles followed by the user's saved ones.
+    pub(crate) fn all_packs(&self) -> Vec<pm_model::stylepack::StylePack> {
+        let mut v = pm_model::stylepack::builtin_packs();
+        v.extend(self.user_packs.iter().cloned());
+        v
+    }
+
+    /// Save a house style to the styles folder (and optionally elsewhere).
+    pub(crate) fn save_pack(&mut self, pack: &pm_model::stylepack::StylePack, export: bool) {
+        let json = pm_model::stylepack::pack_to_json(pack);
+        let file: String = pack
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || c == ' ' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let target = if export {
+            rfd::FileDialog::new()
+                .add_filter("House style", &[pm_model::stylepack::PACK_EXTENSION])
+                .set_file_name(format!("{file}.{}", pm_model::stylepack::PACK_EXTENSION))
+                .save_file()
+        } else {
+            let dir = styles_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            Some(dir.join(format!("{file}.{}", pm_model::stylepack::PACK_EXTENSION)))
+        };
+        let Some(path) = target else { return };
+        match std::fs::write(&path, json) {
+            Ok(()) => {
+                if !export || path.parent() == Some(styles_dir().as_path()) {
+                    self.user_packs.retain(|p| p.name != pack.name);
+                    self.user_packs.push(pack.clone());
+                }
+                self.notify(format!("Saved style \u{201c}{}\u{201d}", pack.name));
+            }
+            Err(e) => self.notify(format!("Could not save the style: {e}")),
+        }
+    }
+
+    /// Load a `.pmstyle` file into the open Typeset sheet.
+    pub(crate) fn load_pack_file(&mut self) -> Option<pm_model::stylepack::StylePack> {
+        let path = rfd::FileDialog::new()
+            .add_filter("House style", &[pm_model::stylepack::PACK_EXTENSION])
+            .pick_file()?;
+        match std::fs::read_to_string(&path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| pm_model::stylepack::pack_from_json(&s))
+        {
+            Ok(p) => Some(p),
+            Err(e) => {
+                self.notify(format!("Could not open the style: {e}"));
+                None
+            }
+        }
     }
 
     /// Add a live table of contents (MAN-32).
