@@ -462,10 +462,6 @@ impl Ctx<'_> {
     }
 
     /// Compose (or fetch) a paragraph.
-    fn compose(&self, cache: &mut LayoutCache, spec: &ParagraphSpec, width: f64) -> Arc<Vec<Line>> {
-        self.compose_narrow(cache, spec, width, 0, width)
-    }
-
     /// Compose with the first `n` lines set to `narrow` (drop caps).
     fn compose_narrow(
         &self,
@@ -952,8 +948,12 @@ fn plan_blocks(ctx: &Ctx, cache: &mut LayoutCache, blocks: &[Block]) -> Vec<Plan
                         style.widows as usize,
                         style.keep_together,
                     );
-                    for i in 0..(cap_lines as usize).min(n).saturating_sub(1) {
-                        plan.breakable[i] = false;
+                    for b in plan
+                        .breakable
+                        .iter_mut()
+                        .take((cap_lines as usize).min(n).saturating_sub(1))
+                    {
+                        *b = false;
                     }
                     plan.is_text = true;
                     plans.push(plan);
