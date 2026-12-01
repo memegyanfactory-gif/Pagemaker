@@ -497,6 +497,28 @@ fn manual_frames_shapes_threading() {
     let r2 = h.state().doc.item(rect_id).unwrap().rect;
     assert!((r2[2] - (r1[2] + 30.0)).abs() < 2.0, "resized: {r2:?}");
     shot(&mut h, "20-shapes");
+    // Text wrap "Around": body text runs beside the rectangle.
+    h.get_by_label("Around").click();
+    h.run_steps(4);
+    assert_eq!(
+        h.state().doc.item(rect_id).unwrap().wrap,
+        pm_model::items::Wrap::Around
+    );
+    {
+        let app = h.state();
+        let r = app.doc.item(rect_id).unwrap().rect;
+        let beside = app.layout.pages[0]
+            .runs
+            .iter()
+            .filter(|g| g.y > r[1] && g.y - g.size < r[1] + r[3] && g.x >= r[0] + r[2])
+            .count();
+        assert!(beside > 3, "text beside the rectangle");
+        assert!(!app.layout.pages[0].runs.iter().any(|g| g.y > r[1] + 2.0
+            && g.y < r[1] + r[3] - 2.0
+            && g.x > r[0] + 1.0
+            && g.x < r[0] + r[2] - 1.0));
+    }
+    shot(&mut h, "20b-wrap-around");
     // Delete and undo.
     key(&mut h, Key::Delete, Modifiers::NONE);
     assert!(h.state().doc.item(rect_id).is_none());

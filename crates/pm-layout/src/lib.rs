@@ -195,6 +195,30 @@ pub struct LayoutResult {
     pub widows_orphans: usize,
     /// Lines that did not fit in the frames of each extra story (LAY-12).
     pub story_overset: Vec<(StoryId, usize)>,
+    /// Where each line (unit) of the main story was placed.
+    pub lines: Vec<LinePos>,
+}
+
+/// A placed line of the main story: block, line index within the block,
+/// page, column rectangle and vertical extent (page points).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LinePos {
+    pub block: BlockId,
+    pub line: usize,
+    pub page: usize,
+    pub col: Rect,
+    pub top: f64,
+    pub h: f64,
+}
+
+/// Lines of a block set beside a "wrap around" item: lines `from..from+count`
+/// lose `cut` points of measure and move right by `dx`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct WrapLines {
+    from: usize,
+    count: usize,
+    cut: f64,
+    dx: f64,
 }
 
 impl LayoutResult {
@@ -371,6 +395,10 @@ struct Ctx<'a> {
     tag_notes: Vec<NoteId>,
     width: f64,
     col_height: f64,
+    /// Blocks whose lines run beside a wrap-around item.
+    wraps: HashMap<BlockId, WrapLines>,
+    /// The block being planned (for `wraps`).
+    cur_block: std::cell::Cell<Option<BlockId>>,
 }
 
 impl Ctx<'_> {
@@ -465,21 +493,24 @@ impl Ctx<'_> {
 
     /// Compose (or fetch) a paragraph.
     /// Compose with the first `n` lines set to `narrow` (drop caps).
-    fn compose_narrow(
+    /// Compose with the first `widths.len()` lines at the given measures and
+    /// the rest at `width`.
+    fn compose_widths(
         &self,
         cache: &mut LayoutCache,
         spec: &ParagraphSpec,
         width: f64,
-        n: usize,
-        narrow: f64,
+        widths: &[f64],
     ) -> Arc<Vec<Line>> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         // pm-text hashes every field that affects composition.
         spec.hash(&mut h);
         width.to_bits().hash(&mut h);
-        if n > 0 {
-            n.hash(&mut h);
-            narrow.to_bits().hash(&mut h);
+        if !widths.is_empty() {
+            widths.len().hash(&mut h);
+            for w in widths {
+                w.to_bits().hash(&mut h);
+            }
         }
         let key = h.finish();
         if let Some(l) = cache.paragraphs.get(&key) {
@@ -488,11 +519,7 @@ impl Ctx<'_> {
         }
         cache.misses += 1;
         let lines = Arc::new(compose(self.book, spec, &|i| {
-            if i < n {
-                narrow
-            } else {
-                width
-            }
+            widths.get(i).copied().unwrap_or(width)
         }));
         cache.paragraphs.insert(key, lines.clone());
         lines
@@ -618,8 +645,31 @@ impl Ctx<'_> {
         });
         let n_narrow = if cap.is_some() { cap_lines as usize } else { 0 };
         let cap_w = cap.as_ref().map_or(0.0, |c| c.3);
-        let lines =
-            self.compose_narrow(cache, &spec, measure, n_narrow, (measure - cap_w).max(1.0));
+        // Per-line measure and shift: drop cap lines, and lines beside a
+        // wrap-around item (LAY-20).
+        let wrap = self
+            .cur_block
+            .get()
+            .and_then(|b| self.wraps.get(&b))
+            .copied();
+        let shift = |i: usize| -> (f64, f64) {
+            let mut cut = 0.0;
+            let mut dx = 0.0;
+            if i < n_narrow {
+                cut += cap_w;
+                dx += cap_w;
+            }
+            if let Some(w) = wrap {
+                if i >= w.from && i < w.from + w.count {
+                    cut += w.cut;
+                    dx += w.dx;
+                }
+            }
+            (cut, dx)
+        };
+        let k = n_narrow.max(wrap.map_or(0, |w| w.from + w.count));
+        let widths: Vec<f64> = (0..k).map(|i| (measure - shift(i).0).max(1.0)).collect();
+        let lines = self.compose_widths(cache, &spec, measure, &widths);
         let links = Arc::new(links);
         let mut units = (0..lines.len())
             .map(|idx| {
@@ -668,7 +718,7 @@ impl Ctx<'_> {
                 pieces.push(Piece::Line {
                     lines: lines.clone(),
                     idx,
-                    dx: if idx < n_narrow { dx + cap_w } else { dx },
+                    dx: dx + shift(idx).1,
                     baseline,
                     links: links.clone(),
                 });
@@ -795,6 +845,7 @@ fn plan_blocks(ctx: &Ctx, cache: &mut LayoutCache, blocks: &[Block]) -> Vec<Plan
     let mut plans = Vec::with_capacity(blocks.len());
     let mut lists = ListState::default();
     for (bi, block) in blocks.iter().enumerate() {
+        ctx.cur_block.set(Some(block.id));
         let style = styles.for_block(block);
         let prev = bi.checked_sub(1).map(|i| blocks[i].role);
         let is_list = |r: Option<Role>| matches!(r, Some(Role::ListItem { .. }));
@@ -1312,6 +1363,10 @@ struct Placer<'a> {
     story_overset: Vec<(StoryId, usize)>,
     /// Text-wrap obstacles (LAY-20): page, area (standoff included), item.
     obstacles: Vec<(usize, Rect, ItemId)>,
+    /// Where each line of the main story went.
+    line_log: Vec<LinePos>,
+    /// Log lines (main story only).
+    log_lines: bool,
 }
 
 impl Placer<'_> {
@@ -1744,6 +1799,16 @@ impl Placer<'_> {
                         });
                     }
                     self.emit(u, rect.x, top, Some(plan.block));
+                    if self.log_lines {
+                        self.line_log.push(LinePos {
+                            block: plan.block,
+                            line: j,
+                            page: self.cur.page,
+                            col: rect,
+                            top,
+                            h: u.h,
+                        });
+                    }
                     let nn = self.new_notes(&u.notes);
                     let nh = self.note_height(&nn, self.cur.foot.len());
                     self.cur.foot.extend(nn);
@@ -1927,12 +1992,108 @@ fn with_toc(
     d
 }
 
+/// Lay out, then let text run beside wrap-around items (LAY-20): lines that
+/// meet such an item are recomposed shorter on its wider side, and the flow is
+/// repeated until the positions settle (at most five passes).
 fn layout_pass(
     doc: &Document,
     book: &FontBook,
     fonts: &Fonts,
     cache: &mut LayoutCache,
     opts: &FlowOptions,
+) -> LayoutResult {
+    let around = around_obstacles(doc);
+    let mut wraps = HashMap::new();
+    let mut r = layout_once(doc, book, fonts, cache, opts, wraps.clone());
+    if around.is_empty() {
+        return r;
+    }
+    for _ in 0..4 {
+        let next = wrap_lines(&r, &around);
+        if next == wraps {
+            break;
+        }
+        wraps = next;
+        r = layout_once(doc, book, fonts, cache, opts, wraps.clone());
+    }
+    r
+}
+
+/// Wrap-around items: page and area (standoff included).
+fn around_obstacles(doc: &Document) -> Vec<(usize, Rect)> {
+    let (w, h) = (doc.setup.size.width.0, doc.setup.size.height.0);
+    doc.items
+        .iter()
+        .filter(|i| i.wraps_around())
+        .map(|i| {
+            let [x, y, rw, rh] = i.rect_on(w, h);
+            let s = i.standoff.max(0.0);
+            (
+                i.page,
+                Rect {
+                    x: x - s,
+                    y: y - s,
+                    w: rw + 2.0 * s,
+                    h: rh + 2.0 * s,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Narrowest useful measure beside an item; below it the text jumps instead.
+const MIN_WRAP_MEASURE: f64 = 48.0;
+
+/// Which lines of which blocks meet a wrap-around item, and how much to
+/// shorten and shift them.
+fn wrap_lines(r: &LayoutResult, around: &[(usize, Rect)]) -> HashMap<BlockId, WrapLines> {
+    let mut out: HashMap<BlockId, WrapLines> = HashMap::new();
+    for l in &r.lines {
+        for (page, o) in around {
+            if *page != l.page
+                || o.y >= l.top + l.h
+                || o.bottom() <= l.top
+                || o.x >= l.col.right()
+                || o.right() <= l.col.x
+            {
+                continue;
+            }
+            let left = o.x - l.col.x;
+            let right = l.col.right() - o.right();
+            let (cut, dx) = if right >= left {
+                (
+                    (o.right() - l.col.x).max(0.0),
+                    (o.right() - l.col.x).max(0.0),
+                )
+            } else {
+                ((l.col.right() - o.x).max(0.0), 0.0)
+            };
+            if l.col.w - cut < MIN_WRAP_MEASURE {
+                continue;
+            }
+            let e = out.entry(l.block).or_insert(WrapLines {
+                from: l.line,
+                count: 0,
+                cut,
+                dx,
+            });
+            let end = (e.from + e.count).max(l.line + 1);
+            e.from = e.from.min(l.line);
+            e.count = end - e.from;
+            e.cut = e.cut.max(cut);
+            e.dx = e.dx.max(dx);
+        }
+    }
+    out
+}
+
+fn layout_once(
+    doc: &Document,
+    book: &FontBook,
+    fonts: &Fonts,
+    cache: &mut LayoutCache,
+    opts: &FlowOptions,
+    wraps: HashMap<BlockId, WrapLines>,
 ) -> LayoutResult {
     let setup = &doc.setup;
     let col0 = columns_for_page(setup, 0)[0];
@@ -1976,6 +2137,8 @@ fn layout_pass(
         tag_notes,
         width: col0.w,
         col_height: col0.h,
+        wraps,
+        cur_block: std::cell::Cell::new(None),
     };
 
     // Footnote bodies, composed at the column width.
@@ -2040,6 +2203,8 @@ fn layout_pass(
         fixed_pos: 0,
         story_overset: Vec::new(),
         obstacles: obstacles(doc),
+        line_log: Vec::new(),
+        log_lines: true,
     };
     placer.new_page();
 
@@ -2097,7 +2262,7 @@ fn obstacles(doc: &Document) -> Vec<(usize, Rect, ItemId)> {
     let (w, h) = (doc.setup.size.width.0, doc.setup.size.height.0);
     doc.items
         .iter()
-        .filter(|i| i.wraps())
+        .filter(|i| i.wraps() && !i.wraps_around())
         .map(|i| {
             let [x, y, rw, rh] = i.rect_on(w, h);
             let s = i.standoff.max(0.0);
@@ -2267,6 +2432,8 @@ fn place_items(placer: &mut Placer, doc: &Document, cache: &mut LayoutCache, opt
             tag_notes: placer.ctx.tag_notes.clone(),
             width,
             col_height: height,
+            wraps: HashMap::new(),
+            cur_block: std::cell::Cell::new(None),
         };
         let plans = plan_blocks(&ctx, cache, &story.blocks);
         let mut sub = Placer {
@@ -2294,6 +2461,8 @@ fn place_items(placer: &mut Placer, doc: &Document, cache: &mut LayoutCache, opt
             fixed_pos: 0,
             story_overset: Vec::new(),
             obstacles: placer.obstacles.clone(),
+            line_log: Vec::new(),
+            log_lines: false,
         };
         let mut over = 0;
         for k in 0..plans.len() {
@@ -2366,6 +2535,7 @@ fn finish(
         outline,
         widows_orphans: placer.widows_orphans,
         story_overset: placer.story_overset,
+        lines: placer.line_log,
     }
 }
 
@@ -3170,6 +3340,89 @@ mod tests {
             r.pages[0].runs.iter().any(|g| g.y > 256.0),
             "text continues below"
         );
+    }
+
+    #[test]
+    fn text_flows_beside_wrap_around_items() {
+        use pm_model::items::{ItemId, ItemKind, PageItem, Paint, Wrap};
+        let mut d = Document::new(setup("A5"), StyleSheet::book(Pt(10.0)));
+        let s = d.add_story();
+        for _ in 0..6 {
+            para(&mut d, s, LONG);
+        }
+        let size = [d.setup.size.width.0, d.setup.size.height.0];
+        let col = columns_for_page(&d.setup, 0)[0];
+        // A box on the left third of the column, partway down the page.
+        let bx = [col.x, 160.0, col.w * 0.35, 90.0];
+        let add = |d: &mut Document, page: usize, rect: [f64; 4], wrap: Wrap| {
+            let id = ItemId(d.fresh());
+            d.items.push(PageItem {
+                id,
+                page,
+                rect,
+                placed_on: size,
+                kind: ItemKind::Rect { radius: 0.0 },
+                paint: Paint::default(),
+                locked: false,
+                wrap,
+                standoff: 6.0,
+            });
+        };
+        add(&mut d, 0, bx, Wrap::Around);
+        let words = |r: &LayoutResult| -> usize {
+            r.pages
+                .iter()
+                .flat_map(|p| p.runs.iter())
+                .filter(|g| g.shaped.text.chars().any(|c| c.is_alphabetic()))
+                .count()
+        };
+        let (r, _, _) = run(&d);
+        let ob = Rect {
+            x: bx[0] - 6.0,
+            y: bx[1] - 6.0,
+            w: bx[2] + 12.0,
+            h: bx[3] + 12.0,
+        };
+        let mut beside = 0;
+        for g in &r.pages[0].runs {
+            let (top, bottom) = (g.y - g.size * 0.75, g.y + g.size * 0.2);
+            if bottom > ob.y && top < ob.bottom() {
+                assert!(
+                    g.x >= ob.right() - 0.5,
+                    "run {:?} at x {} overlaps the item (right edge {})",
+                    g.shaped.text,
+                    g.x,
+                    ob.right()
+                );
+                beside += 1;
+            }
+        }
+        assert!(beside > 10, "text runs beside the item, not just below it");
+        // Nothing is lost compared with no wrap at all.
+        let mut plain = d.clone();
+        plain.items[0].wrap = Wrap::None;
+        let (r0, _, _) = run(&plain);
+        assert!(
+            words(&r) >= words(&r0) - 3,
+            "{} vs {}",
+            words(&r),
+            words(&r0)
+        );
+        // An item on the right side: text stays to its left.
+        let mut d2 = d.clone();
+        d2.items[0].rect = [col.right() - col.w * 0.35, 160.0, col.w * 0.35, 90.0];
+        let (r2, _, _) = run(&d2);
+        let left_edge = col.right() - col.w * 0.35 - 6.0;
+        for g in &r2.pages[0].runs {
+            let (top, bottom) = (g.y - g.size * 0.75, g.y + g.size * 0.2);
+            if bottom > 154.0 && top < 256.0 {
+                assert!(
+                    g.x < left_edge,
+                    "run {:?} starts right of the item",
+                    g.shaped.text
+                );
+            }
+        }
     }
 
     fn body_fonts(r: &LayoutResult) -> std::collections::BTreeSet<FontId> {

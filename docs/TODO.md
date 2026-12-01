@@ -17,7 +17,7 @@
 > - `pm-pdfin` — pure-Rust PDF importer (19 tests); `pm-eval` — synthetic 62-document corpus, accuracy metrics (`docs/eval.md`), page-size matrix, fuzzing, perf budgets
 > - Manual layout: text frames with threading, shapes, image frames, move/resize, jump-over text wrap (`pm-model/src/items.rs`)
 > - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
-> - Tests: **260 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
+> - Tests: **261 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
 >
 > **Manuscript autopilot in progress** (section MAN below, plan in `docs/ai-manuscript-plan.md`): offline part done (Typeset sheet, 10 house styles, rule-based detection, chapter openers, sections) and the AI part is wired: `pm-ai/src/manuscript.rs` labels inline meaning (foreign words, titles, terms, thoughts, emphasis) as character styles, suggests glosses reviewed in the Design tab (accepted = footnote), and researches a genre's conventions online with web search. Next: block semantics (MAN-12), consistency (MAN-16), pack editor (MAN-22), notes policy (MAN-24), canvas suggestion marks (MAN-52), glossary/TOC (MAN-31..34).
 >
@@ -330,7 +330,7 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 
 ### Layout engine
 
-- [ ] **LAY-20** Text wrap around frames: none, bounding box, custom contour, jump over, column break; standoff per side (R 1.7). — ◐ PARTIAL: jump-over wrap with standoff for frames, images and shapes (Auto/None/JumpOver per item); no side-by-side or contour wrap yet
+- [ ] **LAY-20** Text wrap around frames: none, bounding box, custom contour, jump over, column break; standoff per side (R 1.7). — ◐ PARTIAL: wrap modes Auto / Around / Jump / None per item (inspector "Text wrap"); Around: lines beside the item are recomposed on its wider side with the standoff, the flow is repeated until positions settle (max 5 passes), too-narrow gaps fall back to running under; jump-over as before. No contour wrap or per-side standoff yet
 - [ ] **LAY-21** Editable wrap contours and auto-contour from image alpha.
 - [ ] **LAY-22** Baseline grid with align-to-grid per paragraph and first-baseline options.
 - [ ] **LAY-23** Balance columns (live); span and split columns within a frame.

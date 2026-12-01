@@ -83,6 +83,8 @@ pub enum Wrap {
     None,
     /// Text stops above the item and continues below it.
     JumpOver,
+    /// Text flows beside the item, on its wider side (LAY-20).
+    Around,
 }
 
 /// Fill and stroke for shapes and frames.
@@ -146,8 +148,13 @@ impl PageItem {
         match self.wrap {
             Wrap::Auto => !matches!(self.kind, ItemKind::Line { .. }),
             Wrap::None => false,
-            Wrap::JumpOver => true,
+            Wrap::JumpOver | Wrap::Around => true,
         }
+    }
+
+    /// Text flows beside this item rather than jumping over it.
+    pub fn wraps_around(&self) -> bool {
+        self.wrap == Wrap::Around
     }
 
     pub fn is_text(&self) -> bool {

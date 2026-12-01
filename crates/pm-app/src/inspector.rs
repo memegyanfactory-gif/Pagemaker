@@ -717,6 +717,46 @@ impl App {
             );
         }
         ui.add_space(6.0);
+        // Text wrap (LAY-20).
+        if !item.is_text() {
+            use pm_model::items::Wrap;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Text wrap").small().color(pal.muted));
+                let mut wrap = item.wrap;
+                for (w, label, tip) in [
+                    (
+                        Wrap::Auto,
+                        "Auto",
+                        "Jump over for frames, images and shapes; none for lines",
+                    ),
+                    (
+                        Wrap::Around,
+                        "Around",
+                        "Text flows beside the item, on its wider side",
+                    ),
+                    (
+                        Wrap::JumpOver,
+                        "Jump",
+                        "Text stops above the item and continues below",
+                    ),
+                    (Wrap::None, "None", "Text runs under the item"),
+                ] {
+                    if ui
+                        .selectable_label(wrap == w, RichText::new(label).small())
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        wrap = w;
+                    }
+                }
+                if wrap != item.wrap {
+                    let mut it = item.clone();
+                    it.wrap = wrap;
+                    self.apply("Text wrap", Command::SetItem(Box::new(it)));
+                }
+            });
+            ui.add_space(4.0);
+        }
         ui.horizontal_wrapped(|ui| {
             let mut locked = item.locked;
             if ui.checkbox(&mut locked, "Lock").changed() {
