@@ -775,6 +775,17 @@ fn joins(cur: &[Line], l: &Line) -> bool {
     if pb != lb && (cur.iter().all(|x| x.bold_share() > 0.9) || lb) {
         return false;
     }
+    // A one-line, wholly italic heading ("Cover and Evidence") above roman text:
+    // short, no closing punctuation, next line not italic.
+    if cur.len() == 1
+        && p.italic_share() > 0.9
+        && l.italic_share() < 0.5
+        && !ends_sentence(&p.text())
+        && !p.text().trim_end().ends_with([',', ';', ':', '-'])
+        && p.text().split_whitespace().count() <= 12
+    {
+        return false;
+    }
     let pm = p.mono_share() > 0.9;
     if pm != (l.mono_share() > 0.9) {
         return false;

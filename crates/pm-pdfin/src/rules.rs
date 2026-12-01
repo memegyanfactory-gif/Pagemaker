@@ -156,6 +156,9 @@ pub fn is_page_number(t: &str) -> bool {
     k.len() <= 6 && roman(k).is_some()
 }
 
+/// Marker level for italic body-size headings until levels are ranked.
+const ITALIC_HEADING: u8 = 250;
+
 /// Find running headers, footers and folios (IMP-17). Keys are (page index, line
 /// index); a line qualifies when it sits in the top/bottom 8% band and either
 /// repeats (digits normalised) on at least 40% of pages, is a bare page number,
@@ -524,6 +527,21 @@ pub fn classify(pages: &mut [APage<'_>], fonts: &[FontInfo], body: f32) {
                 b.doubt = Some("bold short line at body size looks like a heading".into());
                 continue;
             }
+            let italic = share(b, |l| l.italic_share());
+            if italic > 0.9
+                && (body * 0.95..body * 1.12).contains(&size)
+                && lines == 1
+                && chars <= 80
+                && !geom::ends_sentence(&text)
+                && !text.trim_end().ends_with([',', ';', ':'])
+                && b.tag != Some(TagRole::Paragraph)
+            {
+                // Italic heading on its own line, one level below bold ones.
+                b.kind = BlockKind::Heading(ITALIC_HEADING);
+                b.confidence = 0.55;
+                b.doubt = Some("italic short line at body size looks like a heading".into());
+                continue;
+            }
             b.kind = BlockKind::Body;
             if size >= body * 1.12 && !short {
                 b.confidence = 0.6;
@@ -540,8 +558,17 @@ pub fn classify(pages: &mut [APage<'_>], fonts: &[FontInfo], body: f32) {
             ranks.push(s);
         }
     }
+    let bold_level = pages
+        .iter()
+        .flat_map(|p| p.blocks.iter())
+        .any(|b| b.kind == BlockKind::Heading(0) && b.g.size() < body * 1.12);
     for p in pages.iter_mut() {
         for b in p.blocks.iter_mut() {
+            if b.kind == BlockKind::Heading(ITALIC_HEADING) {
+                let level = ranks.len() + 1 + usize::from(bold_level);
+                b.kind = BlockKind::Heading(level.clamp(1, 6) as u8);
+                continue;
+            }
             if b.kind != BlockKind::Heading(0) {
                 continue;
             }
