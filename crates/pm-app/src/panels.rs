@@ -881,10 +881,24 @@ impl App {
                         });
                     });
                     ui.checkbox(&mut d.smart_quotes, "Curly quotes, proper dashes and ellipses");
-                    ui.add_enabled_ui(false, |ui| {
-                        ui.checkbox(&mut false.clone(), "AI: understand inline meaning and suggest glosses (coming next)");
-                        ui.checkbox(&mut false.clone(), "AI: research this genre's conventions online (coming next)");
+                    let ai_on = self.ai.is_configured();
+                    ui.add_enabled_ui(ai_on, |ui| {
+                        ui.checkbox(&mut d.understand, "AI: mark foreign words, titles, thoughts and terms; suggest glosses")
+                            .on_hover_text("Claude reads the text chapter by chapter. It only labels words; it never changes them. Glosses wait for your review.");
+                        ui.checkbox(&mut d.research, "AI: research how this kind of book is set (web search)");
+                        if d.research {
+                            ui.horizontal(|ui| {
+                                ui.label("Kind of book");
+                                ui.add(egui::TextEdit::singleline(&mut d.topic).hint_text("e.g. cosy mystery, YA fantasy").desired_width(240.0));
+                            });
+                        }
                     });
+                    if !ai_on {
+                        hint(ui, "Add a Claude API key in the AI tab to use the AI options.", &pal);
+                    } else if d.understand {
+                        let (n, _, usd) = pm_ai::manuscript::estimate(&self.doc, &self.ai);
+                        hint(ui, &format!("Reading: about {n} request(s), roughly ${usd:.2}"), &pal);
+                    }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if primary_button(ui, "Typeset", &pal).clicked() {

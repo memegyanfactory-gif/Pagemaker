@@ -138,19 +138,20 @@ pub fn build_body(req: &Request) -> Value {
     if !req.system.is_empty() {
         body["system"] = json!([system]);
     }
-    if !req.tools.is_empty() {
-        body["tools"] = Value::Array(
-            req.tools
-                .iter()
-                .map(|t| {
-                    json!({
-                        "name": t.name,
-                        "description": t.description,
-                        "input_schema": t.input_schema,
-                    })
+    if !req.tools.is_empty() || !req.server_tools.is_empty() {
+        let mut tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "name": t.name,
+                    "description": t.description,
+                    "input_schema": t.input_schema,
                 })
-                .collect(),
-        );
+            })
+            .collect();
+        tools.extend(req.server_tools.iter().cloned());
+        body["tools"] = Value::Array(tools);
     }
     let mut output = serde_json::Map::new();
     if let Some(schema) = &req.json_schema {
@@ -247,6 +248,7 @@ mod tests {
             cache_system: true,
             cache_conversation: true,
             refusal_fallback: true,
+            server_tools: Vec::new(),
         };
         let b = build_body(&req);
         assert_eq!(b["system"][0]["cache_control"]["type"], "ephemeral");

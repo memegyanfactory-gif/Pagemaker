@@ -350,6 +350,7 @@ pub fn suggest_layout(
         cache_system: false,
         cache_conversation: false,
         refusal_fallback: cfg.refusal_fallback,
+        server_tools: Vec::new(),
     };
     let answer = p
         .complete(&req)

@@ -66,6 +66,17 @@ pub enum JobResult {
         conversation: Conversation,
         spend: Spend,
     },
+    /// Online style research for the Typeset sheet (MAN-21).
+    Research {
+        result: Result<pm_ai::manuscript::Research, String>,
+        dialog: Box<TypesetDialog>,
+        spend: Spend,
+    },
+    /// AI understanding pass over the typeset manuscript (MAN-10..16).
+    Understand {
+        result: Result<pm_ai::manuscript::Understanding, String>,
+        spend: Spend,
+    },
 }
 
 pub struct Job {
@@ -83,6 +94,13 @@ pub struct TypesetDialog {
     /// Trim override; `None` = the pack's own.
     pub trim: Option<String>,
     pub smart_quotes: bool,
+    /// AI: label inline meaning and suggest glosses.
+    pub understand: bool,
+    /// AI: research the conventions of this kind of book online.
+    pub research: bool,
+    pub topic: String,
+    /// A researched pack replacing the chosen built-in one.
+    pub custom: Option<pm_model::stylepack::StylePack>,
 }
 
 /// PDF export dialog state (EXP-05 presets).
@@ -152,6 +170,8 @@ pub struct App {
     pub(crate) typeset: Option<TypesetDialog>,
     /// Manuscript report lines (MAN-51).
     pub(crate) manuscript_report: Vec<String>,
+    /// Gloss suggestions waiting for review (MAN-13).
+    pub(crate) glosses: Vec<pm_ai::manuscript::Gloss>,
     /// Installed font families, scanned on a worker thread at start-up.
     pub(crate) system_fonts: Arc<Mutex<Option<Vec<String>>>>,
     pub(crate) missing_fonts: Vec<String>,
@@ -259,6 +279,7 @@ impl App {
             margins_linked: false,
             typeset: None,
             manuscript_report: Vec::new(),
+            glosses: Vec::new(),
             system_fonts: {
                 let slot = Arc::new(Mutex::new(None));
                 let s2 = slot.clone();
@@ -1286,6 +1307,48 @@ impl App {
                 self.apply("Suggested layout", cmd);
                 self.notify(format!("{who}: {reason}"));
             }
+            JobResult::Research {
+                result,
+                mut dialog,
+                spend,
+            } => {
+                self.spend = spend;
+                if self.persistent {
+                    let _ = self.spend.save(&spend_path());
+                }
+                match result {
+                    Ok(r) => {
+                        dialog.custom = Some(r.pack);
+                        self.run_typeset(&dialog);
+                    }
+                    Err(e) => {
+                        self.notify(format!(
+                            "Style research failed ({e}); used the built-in style"
+                        ));
+                        dialog.research = false;
+                        self.run_typeset(&dialog);
+                    }
+                }
+            }
+            JobResult::Understand { result, spend } => {
+                self.spend = spend;
+                if self.persistent {
+                    let _ = self.spend.save(&spend_path());
+                }
+                match result {
+                    Ok(u) => {
+                        let cmd = pm_ai::manuscript::spans_command(&self.doc, &u.spans);
+                        if !matches!(&cmd, Command::Batch(v) if v.is_empty()) {
+                            self.apply("AI inline styles", cmd);
+                        }
+                        self.manuscript_report.extend(u.lines());
+                        self.glosses = u.glosses;
+                        self.right_tab = 0;
+                        self.notify(format!("AI read the manuscript (${:.2})", u.usd));
+                    }
+                    Err(e) => self.notify(format!("AI reading failed: {e}")),
+                }
+            }
             JobResult::Assistant {
                 result,
                 conversation,
@@ -1866,13 +1929,25 @@ impl App {
             pack,
             trim: None,
             smart_quotes: true,
+            understand: self.ai.is_configured(),
+            research: false,
+            topic: String::new(),
+            custom: None,
         });
     }
 
     /// Typeset: rule-based manuscript detection + style pack, one undo step (MAN-30).
     pub(crate) fn run_typeset(&mut self, d: &TypesetDialog) {
         self.finish_edit();
-        let mut pack = pm_model::stylepack::builtin_packs()[d.pack.min(9)].clone();
+        if d.research && d.custom.is_none() && self.ai.is_configured() && !d.topic.trim().is_empty()
+        {
+            self.start_research(d.clone());
+            return;
+        }
+        let mut pack = match &d.custom {
+            Some(p) => p.clone(),
+            None => pm_model::stylepack::builtin_packs()[d.pack.min(9)].clone(),
+        };
         if d.trim.is_some() {
             pack.trim = d.trim.clone();
         }
@@ -1924,10 +1999,141 @@ impl App {
         if found.lines().is_empty() {
             report.push("No chapter headings or scene breaks were recognised; the style was applied to the existing structure.".into());
         }
+        if !pack.sources.is_empty() {
+            report.push(format!(
+                "Researched from {} source(s): {}",
+                pack.sources.len(),
+                pack.sources
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
         self.manuscript_report = report;
+        self.glosses.clear();
         self.right_tab = 0;
         self.canvas.fit_requested = true;
         self.notify(format!("Typeset as {}", pack.name));
+        if d.understand && self.ai.is_configured() {
+            self.start_understanding();
+        }
+    }
+
+    /// Research a kind of book online, then typeset with the result (MAN-21).
+    fn start_research(&mut self, d: TypesetDialog) {
+        if self.job.is_some() {
+            self.notify("The AI is busy; try again in a moment");
+            return;
+        }
+        let cfg = self.ai.clone();
+        let spend = self.spend.clone();
+        let base = pm_model::stylepack::builtin_packs()[d.pack.min(9)].clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let (result, spend) = match pm_ai::connect(&cfg, spend.clone()) {
+                Ok(p) => {
+                    let r = pm_ai::manuscript::research_style_pack(&p, &cfg, &d.topic, &base)
+                        .map_err(|e| e.to_string());
+                    (r, p.spend())
+                }
+                Err(e) => (Err(e.to_string()), spend),
+            };
+            let _ = tx.send(JobResult::Research {
+                result,
+                dialog: Box::new(d),
+                spend,
+            });
+        });
+        self.job = Some(Job {
+            label: "Researching the style online".into(),
+            rx,
+            progress: Arc::new(Mutex::new("Searching publishers' conventions…".into())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+        });
+    }
+
+    /// Label inline meaning and collect gloss suggestions (MAN-10..16).
+    pub(crate) fn start_understanding(&mut self) {
+        if self.job.is_some() {
+            self.notify("The AI is busy; run the reading again from the manuscript report");
+            return;
+        }
+        let doc = self.doc.clone();
+        let cfg = self.ai.clone();
+        let spend = self.spend.clone();
+        let (tx, rx) = channel();
+        let (n, _, usd) = pm_ai::manuscript::estimate(&doc, &cfg);
+        let progress = Arc::new(Mutex::new(format!(
+            "Reading the manuscript (about {n} part(s), ~${usd:.2})…"
+        )));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (p2, c2) = (progress.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            let (result, spend) = match pm_ai::connect(&cfg, spend.clone()) {
+                Ok(p) => {
+                    let r = pm_ai::manuscript::understand(
+                        &p,
+                        &cfg,
+                        &doc,
+                        &|done, total| {
+                            if let Ok(mut m) = p2.lock() {
+                                *m = format!("Reading the manuscript ({done}/{total})…");
+                            }
+                        },
+                        &c2,
+                    )
+                    .map_err(|e| e.to_string());
+                    (r, p.spend())
+                }
+                Err(e) => (Err(e.to_string()), spend),
+            };
+            let _ = tx.send(JobResult::Understand { result, spend });
+        });
+        self.job = Some(Job {
+            label: "AI is reading the manuscript".into(),
+            rx,
+            progress,
+            cancel,
+            started: Instant::now(),
+        });
+    }
+
+    /// Accept one gloss suggestion as a footnote (MAN-13).
+    pub(crate) fn accept_gloss(&mut self, i: usize) {
+        if i >= self.glosses.len() {
+            return;
+        }
+        let g = self.glosses.remove(i);
+        match pm_ai::manuscript::gloss_command(&self.doc, &g, pm_model::doc::NoteKind::Footnote) {
+            Some(cmd) => self.apply("Add gloss", cmd),
+            None => self.notify(format!(
+                "\u{201c}{}\u{201d} is no longer in the text",
+                g.term
+            )),
+        }
+    }
+
+    /// Accept every gloss as one undo step.
+    pub(crate) fn accept_all_glosses(&mut self) {
+        let mut scratch = self.doc.clone();
+        let mut cmds = Vec::new();
+        for g in std::mem::take(&mut self.glosses) {
+            if let Some(c) =
+                pm_ai::manuscript::gloss_command(&scratch, &g, pm_model::doc::NoteKind::Footnote)
+            {
+                if c.clone().apply(&mut scratch).is_ok() {
+                    cmds.push(c);
+                }
+            }
+        }
+        if !cmds.is_empty() {
+            let n = cmds.len();
+            self.apply("Add glosses", Command::Batch(cmds));
+            self.notify(format!("Added {n} gloss(es) as footnotes"));
+        }
     }
 
     pub(crate) fn open_export_dialog(&mut self) {

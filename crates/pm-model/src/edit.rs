@@ -46,6 +46,9 @@ pub enum Command {
     SetSetup(Box<PageSetup>),
     SetStyles(Box<StyleSheet>),
     SetMeta(Box<Meta>),
+    /// Add a footnote or endnote (a zero id gets a fresh one).
+    AddNote(Box<crate::doc::Note>),
+    RemoveNote(crate::doc::NoteId),
     /// Scene-break ornament text.
     SetOrnament(String),
     /// Front/body/back sections (MAN-02).
@@ -163,6 +166,27 @@ impl Command {
             }
             Command::SetMeta(meta) => {
                 Command::SetMeta(Box::new(std::mem::replace(&mut doc.meta, *meta)))
+            }
+            Command::AddNote(mut note) => {
+                if note.id.0 == 0 {
+                    note.id = crate::doc::NoteId(doc.fresh());
+                }
+                for b in &mut note.blocks {
+                    if b.id.0 == 0 {
+                        b.id = BlockId(doc.fresh());
+                    }
+                }
+                let id = note.id;
+                doc.notes.push(*note);
+                Command::RemoveNote(id)
+            }
+            Command::RemoveNote(id) => {
+                let i = doc
+                    .notes
+                    .iter()
+                    .position(|n| n.id == id)
+                    .ok_or_else(|| EditError(format!("no note with id {}", id.0)))?;
+                Command::AddNote(Box::new(doc.notes.remove(i)))
             }
             Command::SetOrnament(s) => {
                 Command::SetOrnament(std::mem::replace(&mut doc.scene_break, s))

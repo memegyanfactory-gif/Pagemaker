@@ -68,6 +68,8 @@ pub struct Request {
     pub cache_conversation: bool,
     /// Allow a server-side refusal fallback where the model supports it.
     pub refusal_fallback: bool,
+    /// Anthropic-hosted tools sent verbatim (e.g. `web_search_20260209`).
+    pub server_tools: Vec<Value>,
 }
 
 impl Request {

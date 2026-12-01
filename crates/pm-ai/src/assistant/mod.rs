@@ -156,6 +156,7 @@ impl Assistant {
                 cache_system: true,
                 cache_conversation: true,
                 refusal_fallback: cfg.refusal_fallback,
+                server_tools: Vec::new(),
             };
             let resp = provider.complete(&req)?;
             usage.add(&resp.usage);

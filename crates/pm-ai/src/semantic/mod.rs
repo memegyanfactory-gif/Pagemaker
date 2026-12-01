@@ -263,6 +263,7 @@ fn request(cfg: &AiConfig, model: &str, messages: Vec<Message>, blocks: usize) -
         cache_system: true,
         cache_conversation: false,
         refusal_fallback: cfg.refusal_fallback,
+        server_tools: Vec::new(),
     }
 }
 

@@ -17,9 +17,9 @@
 > - `pm-pdfin` — pure-Rust PDF importer (19 tests); `pm-eval` — synthetic 62-document corpus, accuracy metrics (`docs/eval.md`), page-size matrix, fuzzing, perf budgets
 > - Manual layout: text frames with threading, shapes, image frames, move/resize, jump-over text wrap (`pm-model/src/items.rs`)
 > - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
-> - Tests: **242 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
+> - Tests: **249 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
 >
-> **Manuscript autopilot in progress** (section MAN below, plan in `docs/ai-manuscript-plan.md`): offline part done — Typeset sheet with 10 house styles, rule-based detection, chapter openers, sections. Next: the AI understanding pass (MAN-10..16) and online style research (MAN-21).
+> **Manuscript autopilot in progress** (section MAN below, plan in `docs/ai-manuscript-plan.md`): offline part done (Typeset sheet, 10 house styles, rule-based detection, chapter openers, sections) and the AI part is wired: `pm-ai/src/manuscript.rs` labels inline meaning (foreign words, titles, terms, thoughts, emphasis) as character styles, suggests glosses reviewed in the Design tab (accepted = footnote), and researches a genre's conventions online with web search. Next: block semantics (MAN-12), consistency (MAN-16), pack editor (MAN-22), notes policy (MAN-24), canvas suggestion marks (MAN-52), glossary/TOC (MAN-31..34).
 >
 > **Not finished / next steps, in order:**
 > 1. ~~PDF import~~ — done and merged (pm-pdfin); end-to-end test exports the sample to PDF and re-imports it in the app.
@@ -272,18 +272,18 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 - [x] **MAN-04** Chapter openers: start on recto, sink, drop cap (LAY-28), small caps first line; scene-break ornament block. — ✅ DONE: chapter styles: new page, start on recto (blank verso inserted), sink, drop cap (2+ lines), small-caps lead-in; `Role::SceneBreak` drawn as the pack ornament
 
 **Understanding**
-- [ ] **MAN-10** `pm-ai::manuscript` pass: chapter batching, running manuscript profile, ID and offset labelling with JSON-schema output.
+- [x] **MAN-10** `pm-ai::manuscript` pass: chapter batching, running manuscript profile, ID and offset labelling with JSON-schema output. — ✅ DONE: pm-ai/src/manuscript.rs: batches split at chapters (~12k chars), block ids + exact-substring labelling with JSON-schema output, fast model, cached system prompt, progress/cancel, a failed batch is skipped not fatal; cost estimate shown in the Typeset sheet. No running profile across batches yet
 - [ ] **MAN-11** Book structure detection (parts, chapters, epigraphs, scene breaks, front and back matter).
 - [ ] **MAN-12** Block semantics (dialogue, letters, verse, recipes, sidebars, lists, quotes).
-- [ ] **MAN-13** Inline semantics as offset ranges mapped to character styles; validator: offsets in range, no overlaps conflicting, text unchanged.
-- [ ] **MAN-14** Gloss suggestions: term, offset, a draft definition, and placement (footnote, endnote or glossary); never inserted without acceptance.
+- [x] **MAN-13** Inline semantics as offset ranges mapped to character styles; validator: offsets in range, no overlaps conflicting, text unchanged. — ✅ DONE: spans become character styles (Foreign/Title/Term/Thought/Emphasis) in one undo step; validator: block in batch, substring present, no overlaps, whole-paragraph spans rejected, text never changed; existing styles/links/notes/lead-ins are left alone
+- [ ] **MAN-14** Gloss suggestions: term, offset, a draft definition, and placement (footnote, endnote or glossary); never inserted without acceptance. — ◐ PARTIAL: gloss suggestions (term + draft definition) listed in the Design tab with Add as footnote / Skip / Add all; never inserted without acceptance (AddNote + reference after the term). Endnote/glossary placement not yet
 - [ ] **MAN-15** Editorial markers and comments detection; kept out of print. — ◐ PARTIAL: rules hide [TK], [TBD], [insert …], NOTE TO EDITOR, {{…}} paragraphs (`Block.hidden`) and list them in the report; AI version not yet
 - [ ] **MAN-16** Consistency suggestions (AI-24 subset).
 - [x] **MAN-17** Rules-only fallback: scene breaks, `CHAPTER n` patterns, `*word*` emphasis and common markers without AI. — ✅ DONE: pm-import/src/manuscript.rs: scene breaks, Chapter/Part lines (words, digits, roman), title line, front/back matter, editorial markers, sections
 
 **Style**
 - [x] **MAN-20** Ten built-in style packs (listed above), with tests that each lays out the sample manuscripts cleanly at its trim sizes. — ✅ DONE: 10 built-in packs: Trade fiction, Literary fiction, Memoir, Non-fiction, Academic, Report, Poetry, Children's, Cookbook, Newsletter
-- [ ] **MAN-21** "Research online": web-search-backed pack builder (Claude web search tool) returning rules plus citations; injection-safe prompt; cost cap.
+- [x] **MAN-21** "Research online": web-search-backed pack builder (Claude web search tool) returning rules plus citations; injection-safe prompt; cost cap. — ✅ DONE: research_style_pack: Opus 5.5 with web_search_20260209 (max 5 searches), pause_turn handled, JSON answer validated value by value onto a base pack, cited URLs kept in pack.sources and shown in the report; topic and web pages treated as data. Typeset sheet option "research how this kind of book is set"
 - [ ] **MAN-22** Pack editor UI: every rule with its source; save and load packs (`.pmstyle`).
 - [ ] **MAN-23** Genre and trim auto-suggestion from the manuscript profile (extends AI-04). — ◐ PARTIAL: rules pick the default pack (chapters/scene breaks → Trade fiction, many notes → Non-fiction, tables → Report); AI version not yet
 - [ ] **MAN-24** Notes policy: footnotes, chapter endnotes, book endnotes or glossary, switchable after the fact.
@@ -298,9 +298,9 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 
 **Review UI**
 - [x] **MAN-50** "Typeset this manuscript" sheet with the five options and AI-chosen defaults. — ✅ DONE: Typeset sheet: 10 packs with summaries, trim override, smart quotes; opens automatically after importing a manuscript, or from Design › "Typeset as a book…"
-- [ ] **MAN-51** Manuscript report panel: grouped findings, toggles, "Show me", accept all / one by one. — ◐ PARTIAL: Manuscript report in the Design tab (title, chapters, scene breaks, front/back matter, hidden notes) with Undo typesetting; no per-item toggles or "Show me" yet
+- [ ] **MAN-51** Manuscript report panel: grouped findings, toggles, "Show me", accept all / one by one. — ◐ PARTIAL: Manuscript report in the Design tab (title, chapters, scene breaks, front/back matter, hidden notes, AI counts, research sources) with gloss review and Undo typesetting; no per-item toggles or "Show me" yet
 - [ ] **MAN-52** Suggestion marks on the canvas (gloss, italic, consistency), with an accept/reject popover.
-- [ ] **MAN-53** Privacy and cost preview before sending; works with the existing monthly cap.
+- [ ] **MAN-53** Privacy and cost preview before sending; works with the existing monthly cap. — ◐ PARTIAL: the Typeset sheet shows the request count and cost estimate; the monthly cap applies (Metered provider). No privacy summary for this pass yet
 
 **Quality**
 - [ ] **MAN-60** Manuscript corpus in pm-eval: generated novels, memoirs and academic chapters with ground-truth front matter, scene breaks, foreign words, terms and editorial markers.

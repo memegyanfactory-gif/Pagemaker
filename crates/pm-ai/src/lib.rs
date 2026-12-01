@@ -19,6 +19,7 @@ pub mod config;
 pub mod error;
 pub mod keys;
 pub mod layout;
+pub mod manuscript;
 pub mod provider;
 pub mod semantic;
 pub mod templates;

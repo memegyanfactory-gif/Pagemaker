@@ -566,3 +566,105 @@ fn manuscript_typeset_flow() {
         .iter()
         .all(|x| x.role != pm_model::doc::Role::SceneBreak));
 }
+
+#[test]
+fn ai_reading_applies_styles_and_glosses() {
+    use pm_ai::manuscript::{Gloss, InlineSpan, Understanding};
+    let mut h = harness();
+    open_sample(&mut h);
+    let mut text = String::new();
+    for c in ["One", "Two"] {
+        text.push_str(&format!("Chapter {c}\n\n"));
+        text.push_str("The evening was long and the fire burned low in the grate.\n\n");
+        text.push_str("She read Moby-Dick again. The kist stood by the door, and she felt a quiet Schadenfreude.\n\n");
+        text.push_str("* * *\n\nMorning came.\n\n");
+    }
+    h.state_mut()
+        .import_bytes(text.into_bytes(), std::path::PathBuf::from("kist.txt"));
+    wait_for_job(&mut h);
+    h.run_steps(4);
+    h.get_by_label("Typeset").click();
+    h.run_steps(4);
+    // Feed an AI answer through the job channel, as the worker thread would.
+    let (id, body) = {
+        let b = h.state().doc.stories[0]
+            .blocks
+            .iter()
+            .find(|b| b.text().contains("Moby-Dick"))
+            .unwrap();
+        (b.id, b.text())
+    };
+    let at = |t: &str| body.find(t).unwrap();
+    let u = Understanding {
+        spans: vec![
+            InlineSpan {
+                block: id,
+                start: at("Moby-Dick"),
+                end: at("Moby-Dick") + 9,
+                kind: "Title".into(),
+                text: "Moby-Dick".into(),
+            },
+            InlineSpan {
+                block: id,
+                start: at("Schadenfreude"),
+                end: at("Schadenfreude") + 13,
+                kind: "Foreign".into(),
+                text: "Schadenfreude".into(),
+            },
+        ],
+        glosses: vec![Gloss {
+            block: id,
+            term: "kist".into(),
+            at: at("kist") + 4,
+            definition: "A wooden chest (Scots).".into(),
+        }],
+        batches: 1,
+        ..Default::default()
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(crate::app::JobResult::Understand {
+        result: Ok(u),
+        spend: pm_ai::Spend::default(),
+    })
+    .unwrap();
+    h.state_mut().job = Some(crate::app::Job {
+        label: "AI is reading the manuscript".into(),
+        rx,
+        progress: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        started: std::time::Instant::now(),
+    });
+    h.run_steps(6);
+    {
+        let app = h.state();
+        let b = app.doc.block(id).unwrap();
+        assert_eq!(b.text(), body, "AI never changes the words");
+        assert!(b
+            .runs
+            .iter()
+            .any(|r| r.text == "Moby-Dick" && r.char_style.as_deref() == Some("Title")));
+        assert!(b
+            .runs
+            .iter()
+            .any(|r| r.text == "Schadenfreude" && r.char_style.as_deref() == Some("Foreign")));
+        assert_eq!(app.glosses.len(), 1);
+        assert!(app
+            .manuscript_report
+            .iter()
+            .any(|l| l.contains("1 title of a work")));
+    }
+    shot(&mut h, "23-ai-glosses");
+    let notes = h.state().doc.notes.len();
+    h.get_by_label("Add as footnote").click();
+    h.run_steps(4);
+    let app = h.state();
+    assert!(app.glosses.is_empty());
+    assert_eq!(app.doc.notes.len(), notes + 1);
+    assert!(app
+        .doc
+        .block(id)
+        .unwrap()
+        .runs
+        .iter()
+        .any(|r| r.note.is_some()));
+}

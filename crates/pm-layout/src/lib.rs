@@ -619,7 +619,7 @@ impl Ctx<'_> {
         let lines =
             self.compose_narrow(cache, &spec, measure, n_narrow, (measure - cap_w).max(1.0));
         let links = Arc::new(links);
-        (0..lines.len())
+        let mut units = (0..lines.len())
             .map(|idx| {
                 let notes = lines[idx]
                     .fragments
@@ -677,7 +677,17 @@ impl Ctx<'_> {
                     notes,
                 }
             })
-            .collect()
+            .collect::<Vec<Unit>>();
+        // A paragraph shorter than its drop cap still makes room for the
+        // whole cap, so the next paragraph does not run into it.
+        if n_narrow > units.len() {
+            let extra = (n_narrow - units.len()) as f64 * leading;
+            if let Some(last) = units.last_mut() {
+                last.h += extra;
+                last.slack = 0.0;
+            }
+        }
+        units
     }
 }
 
@@ -3216,6 +3226,32 @@ mod tests {
                 .filter(|g| g.shaped.text.starts_with("..."))
                 .count(),
             3
+        );
+    }
+
+    #[test]
+    fn short_paragraph_makes_room_for_its_drop_cap() {
+        let mut st = StyleSheet::book(Pt(10.0));
+        st.headings[0].drop_cap_lines = 3;
+        let mut d = Document::new(setup("A5"), st);
+        let s = d.add_story();
+        d.push_block(s, Role::Heading(1), vec![Run::plain("One")]);
+        para(&mut d, s, "Tiny.");
+        para(&mut d, s, "Next paragraph starts here.");
+        d.assign_ids();
+        let (r, _, _) = run(&d);
+        let p = &r.pages[0];
+        let cap = p.runs.iter().find(|g| g.shaped.text == "T").expect("cap");
+        let next = p
+            .runs
+            .iter()
+            .find(|g| g.shaped.text.starts_with("Next"))
+            .unwrap();
+        assert!(
+            next.y - next.size > cap.y,
+            "next paragraph (baseline {}) runs into the cap (baseline {})",
+            next.y,
+            cap.y
         );
     }
 

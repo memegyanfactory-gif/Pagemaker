@@ -768,6 +768,43 @@ impl App {
                     for l in &self.manuscript_report {
                         ui.label(RichText::new(format!("• {l}")).small());
                     }
+                    if !self.glosses.is_empty() {
+                        ui.add_space(6.0);
+                        section_title(ui, "Suggested glosses", &pal);
+                        let mut accept = None;
+                        let mut skip = None;
+                        for (i, g) in self.glosses.iter().enumerate() {
+                            ui.label(RichText::new(&g.term).strong().small());
+                            ui.label(RichText::new(&g.definition).small());
+                            ui.horizontal(|ui| {
+                                if small_button(ui, "Add as footnote", &pal).clicked() {
+                                    accept = Some(i);
+                                }
+                                if small_button(ui, "Skip", &pal).clicked() {
+                                    skip = Some(i);
+                                }
+                            });
+                        }
+                        if let Some(i) = accept {
+                            self.accept_gloss(i);
+                        } else if let Some(i) = skip {
+                            self.glosses.remove(i);
+                        }
+                        ui.horizontal(|ui| {
+                            if small_button(ui, "Add all", &pal).clicked() {
+                                self.accept_all_glosses();
+                            }
+                            if small_button(ui, "Skip all", &pal).clicked() {
+                                self.glosses.clear();
+                            }
+                        });
+                    }
+                    if self.ai.is_configured()
+                        && self.job.is_none()
+                        && small_button(ui, "AI: read inline meaning again", &pal).clicked()
+                    {
+                        self.start_understanding();
+                    }
                     ui.horizontal(|ui| {
                         if small_button(ui, "Undo typesetting", &pal).clicked() {
                             self.undo();
