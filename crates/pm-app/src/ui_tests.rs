@@ -552,6 +552,15 @@ fn manuscript_typeset_flow() {
     assert!(b.iter().any(|x| x.hidden), "editorial note hidden");
     assert!(app.doc.styles.headings[0].drop_cap_lines >= 2);
     assert!(!app.manuscript_report.is_empty());
+    assert!(
+        app.layout.pages[0].folio.is_empty(),
+        "title page carries no folio"
+    );
+    assert_eq!(app.doc.sections[0].kind, pm_model::doc::SectionKind::Front);
+    assert!(
+        b.iter().any(|x| x.style.as_deref() == Some("Dedication")),
+        "dedication text styled"
+    );
     let all: String = b.iter().map(|x| x.text()).collect();
     assert!(all.contains('\u{201c}'), "curly quotes");
     assert!(

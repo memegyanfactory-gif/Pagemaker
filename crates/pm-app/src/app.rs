@@ -1337,7 +1337,7 @@ impl App {
                 }
                 match result {
                     Ok(u) => {
-                        let cmd = pm_ai::manuscript::spans_command(&self.doc, &u.spans);
+                        let cmd = pm_ai::manuscript::understanding_command(&self.doc, &u);
                         if !matches!(&cmd, Command::Batch(v) if v.is_empty()) {
                             self.apply("AI inline styles", cmd);
                         }

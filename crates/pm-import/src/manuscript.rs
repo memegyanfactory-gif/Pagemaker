@@ -203,8 +203,28 @@ pub fn detect(doc: &Document) -> (Command, Findings) {
     let mut first_chapter: Option<usize> = None;
     let mut back_start: Option<usize> = None;
     let mut front_start: Option<usize> = None;
+    // Paragraph style for the text under a "Dedication" or "Epigraph" heading.
+    let mut under: Option<&'static str> = None;
     for (i, b) in story.blocks.iter().enumerate() {
         let text = b.text();
+        let k0 = key(&text);
+        let heading_like = b.role.is_heading()
+            || (text.chars().count() <= 40
+                && (FRONT.contains(&k0.as_str()) || chapter_kind(&text).is_some()));
+        if heading_like {
+            under = match k0.as_str() {
+                "dedication" if first_chapter.is_none() => Some("Dedication"),
+                "epigraph" if first_chapter.is_none() => Some("Epigraph"),
+                _ => None,
+            };
+        } else if let Some(st) = under {
+            if b.role == Role::Paragraph && b.style.is_none() && !text.trim().is_empty() {
+                let mut x = b.clone();
+                x.style = Some(st.to_string());
+                cmds.push(Command::ReplaceBlock { block: Box::new(x) });
+                continue;
+            }
+        }
         let mut nb: Option<Block> = None;
         let set = |nb: &mut Option<Block>, f: &dyn Fn(&mut Block)| {
             let blk = nb.get_or_insert_with(|| b.clone());
@@ -372,6 +392,12 @@ mod tests {
         let roles: Vec<Role> = d.stories[0].blocks.iter().map(|b| b.role).collect();
         assert_eq!(roles[2], Role::Heading(1));
         assert_eq!(roles[4], Role::SceneBreak);
+        assert_eq!(
+            d.stories[0].blocks[1].style.as_deref(),
+            Some("Dedication"),
+            "text under the Dedication heading"
+        );
+        assert_eq!(d.stories[0].blocks[3].style, None);
         assert_eq!(roles[6], Role::Heading(1));
         assert!(d.stories[0].blocks[5].hidden);
         assert_eq!(d.sections.len(), 3);

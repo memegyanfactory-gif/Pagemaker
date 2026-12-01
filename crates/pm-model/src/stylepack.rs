@@ -15,6 +15,68 @@ use crate::units::Pt;
 /// pass labels text with these names; the pack decides how they look.
 pub const INLINE_KINDS: [&str; 6] = ["Foreign", "Title", "Term", "Thought", "Emphasis", "Lead-in"];
 
+/// Paragraph-style names created for block kinds (MAN-12).
+pub const BLOCK_KINDS: [&str; 5] = ["Epigraph", "Verse", "Letter", "Dedication", "Sidebar"];
+
+/// Named paragraph styles for the block kinds, derived from the body style.
+pub fn block_styles(styles: &StyleSheet) -> Vec<crate::doc::NamedStyle> {
+    let body = &styles.body;
+    let b = body.font_size.0;
+    let lead = body.leading.0;
+    let mk = |name: &str, f: &dyn Fn(&mut crate::doc::ParagraphStyle)| {
+        let mut st = body.clone();
+        st.first_line_indent = Pt::ZERO;
+        f(&mut st);
+        crate::doc::NamedStyle {
+            name: name.to_string(),
+            based_on: None,
+            next: None,
+            style: st,
+        }
+    };
+    vec![
+        mk("Epigraph", &|s| {
+            s.italic = true;
+            s.font_size = Pt(b * 0.92);
+            s.leading = Pt(lead * 0.95);
+            s.left_indent = Pt(b * 6.0);
+            s.right_indent = Pt(b * 2.0);
+            s.align = Align::Left;
+            s.space_after = Pt(lead * 0.5);
+            s.hyphenate = false;
+        }),
+        mk("Verse", &|s| {
+            s.left_indent = Pt(b * 2.5);
+            s.align = Align::Left;
+            s.hyphenate = false;
+            s.space_before = Pt(lead * 0.25);
+            s.space_after = Pt(lead * 0.25);
+            s.keep_together = true;
+        }),
+        mk("Letter", &|s| {
+            s.left_indent = Pt(b * 2.0);
+            s.right_indent = Pt(b * 2.0);
+            s.space_before = Pt(lead * 0.5);
+            s.space_after = Pt(lead * 0.5);
+        }),
+        mk("Dedication", &|s| {
+            s.italic = true;
+            s.align = Align::Center;
+            s.space_before = Pt(lead * 4.0);
+            s.hyphenate = false;
+        }),
+        mk("Sidebar", &|s| {
+            s.font_size = Pt(b * 0.9);
+            s.leading = Pt(lead * 0.92);
+            s.left_indent = Pt(b);
+            s.right_indent = Pt(b);
+            s.space_before = Pt(lead * 0.5);
+            s.space_after = Pt(lead * 0.5);
+            s.align = Align::Left;
+        }),
+    ]
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StylePack {
@@ -233,8 +295,20 @@ pub fn apply(doc: &Document, pack: &StylePack) -> Command {
     base.facing_pages = pack.facing;
     let (mut setup, mut styles): (PageSetup, StyleSheet) = templates::apply(&pack.template, &base);
     setup.facing_pages = pack.facing;
-    // Keep user-defined styles.
+    // Keep user-defined styles; the pack's block styles replace older ones.
     styles.custom = doc.styles.custom.clone();
+    let mut kinds = block_styles(&styles);
+    if !pack.indent_paragraphs {
+        for k in &mut kinds {
+            if k.style.space_after.0 <= 0.0 {
+                k.style.space_after = Pt(k.style.leading.0 * 0.5);
+            }
+        }
+    }
+    for k in kinds {
+        styles.custom.retain(|c| c.name != k.name);
+        styles.custom.push(k);
+    }
     for cs in &doc.styles.char_styles {
         if !pack.inline.iter().any(|p| p.name == cs.name) {
             styles.char_styles.push(cs.clone());
@@ -299,7 +373,16 @@ pub fn apply(doc: &Document, pack: &StylePack) -> Command {
             }
         }
         // Sections: front matter before the first chapter, body from it.
-        if pack.front_roman {
+        if pack.front_roman && doc.sections.iter().any(|s| s.kind == SectionKind::Body) {
+            // Structure already detected: keep it, number the front in roman.
+            let mut sections = doc.sections.clone();
+            for s in &mut sections {
+                if s.kind == SectionKind::Front {
+                    s.numbering = Numbering::Roman;
+                }
+            }
+            cmds.push(Command::SetSections(sections));
+        } else if pack.front_roman {
             let first_chapter = story.blocks.iter().position(|b| b.role == chapter);
             let mut sections = doc
                 .sections

@@ -2280,6 +2280,22 @@ fn add_folios(
             }
         }
         number += 1;
+        // Pages before the first section, and display pages (title,
+        // dedication, epigraph, part titles), are counted but not numbered.
+        if current.is_none() && !sections.is_empty() {
+            continue;
+        }
+        let display = !p.blocks.is_empty()
+            && p.blocks.iter().all(|pb| {
+                order.get(&pb.block) == Some(&0)
+                    || doc.block(pb.block).is_some_and(|b| {
+                        b.role.is_heading()
+                            || matches!(b.style.as_deref(), Some("Dedication" | "Epigraph"))
+                    })
+            });
+        if display && !sections.is_empty() {
+            continue;
+        }
         let style = current
             .map(|k| sections[k].1.numbering)
             .unwrap_or(Numbering::Arabic);
