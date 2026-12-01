@@ -87,7 +87,7 @@ fn units(doc: &Document) -> Vec<Unit> {
                 }
                 Kind::Caption
             }
-            Role::PageBreak => continue,
+            Role::PageBreak | Role::SceneBreak => continue,
         };
         out.push(Unit {
             kind,

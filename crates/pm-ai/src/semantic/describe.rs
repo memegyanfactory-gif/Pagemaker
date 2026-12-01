@@ -76,6 +76,7 @@ pub fn role_name(role: Role) -> (&'static str, Option<u8>, Option<bool>) {
         Role::Table => ("table", None, None),
         Role::Figure => ("figure", None, None),
         Role::PageBreak => ("page_break", None, None),
+        Role::SceneBreak => ("scene_break", None, None),
     }
 }
 

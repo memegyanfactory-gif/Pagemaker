@@ -64,6 +64,12 @@ pub fn emit(doc: &Document, image_dir: &str) -> (String, Vec<(String, Vec<u8>)>)
                 out.push_str("*\n\n");
             }
             Role::PageBreak => {}
+            Role::SceneBreak => out.push_str(
+                "
+* * *
+
+",
+            ),
         }
         // Footnote definitions go right after the block that references them.
         if !note_defs.is_empty() && !matches!(b.role, Role::ListItem { .. }) {

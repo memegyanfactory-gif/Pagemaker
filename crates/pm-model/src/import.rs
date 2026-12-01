@@ -63,7 +63,7 @@ impl ImportReport {
                 Role::ListItem { .. } => self.list_items += 1,
                 Role::Table => self.tables += 1,
                 Role::Figure => self.figures += 1,
-                Role::PageBreak => {}
+                Role::PageBreak | Role::SceneBreak => {}
             }
         }
         self.notes = doc.notes.len();

@@ -463,17 +463,39 @@ impl Ctx<'_> {
 
     /// Compose (or fetch) a paragraph.
     fn compose(&self, cache: &mut LayoutCache, spec: &ParagraphSpec, width: f64) -> Arc<Vec<Line>> {
+        self.compose_narrow(cache, spec, width, 0, width)
+    }
+
+    /// Compose with the first `n` lines set to `narrow` (drop caps).
+    fn compose_narrow(
+        &self,
+        cache: &mut LayoutCache,
+        spec: &ParagraphSpec,
+        width: f64,
+        n: usize,
+        narrow: f64,
+    ) -> Arc<Vec<Line>> {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         // pm-text hashes every field that affects composition.
         spec.hash(&mut h);
         width.to_bits().hash(&mut h);
+        if n > 0 {
+            n.hash(&mut h);
+            narrow.to_bits().hash(&mut h);
+        }
         let key = h.finish();
         if let Some(l) = cache.paragraphs.get(&key) {
             cache.hits += 1;
             return l.clone();
         }
         cache.misses += 1;
-        let lines = Arc::new(compose(self.book, spec, &|_| width));
+        let lines = Arc::new(compose(self.book, spec, &|i| {
+            if i < n {
+                narrow
+            } else {
+                width
+            }
+        }));
         cache.paragraphs.insert(key, lines.clone());
         lines
     }
@@ -492,6 +514,36 @@ impl Ctx<'_> {
         dx: f64,
         background: Option<[u8; 3]>,
     ) -> Vec<Unit> {
+        self.text_units_cap(
+            cache,
+            runs,
+            style,
+            first_line_indent,
+            left_indent,
+            marker,
+            width,
+            dx,
+            background,
+            0,
+        )
+    }
+
+    /// [`Self::text_units`] with an optional drop cap spanning `cap_lines` lines
+    /// (MAN-04): the first letter is set large in the margin of those lines.
+    #[allow(clippy::too_many_arguments)]
+    fn text_units_cap(
+        &self,
+        cache: &mut LayoutCache,
+        runs: &[Run],
+        style: &ParagraphStyle,
+        first_line_indent: f64,
+        left_indent: f64,
+        marker: Option<String>,
+        width: f64,
+        dx: f64,
+        background: Option<[u8; 3]>,
+        cap_lines: u8,
+    ) -> Vec<Unit> {
         let name = style.family_name.as_deref();
         let family = family_of(self.fonts, self.book, style.family, name);
         let mut missing = Vec::new();
@@ -499,6 +551,30 @@ impl Ctx<'_> {
             missing.push(n.to_string());
         }
         let mut links = Vec::new();
+        // Drop cap: take the first letter (with any opening quote) out of the text.
+        let mut cap: Option<(String, FontId)> = None;
+        let mut owned: Vec<Run>;
+        let runs = if cap_lines >= 2 {
+            owned = runs.to_vec();
+            if let Some(r) = owned.iter_mut().find(|r| !r.text.trim().is_empty()) {
+                let t = r.text.trim_start().to_string();
+                let mut end = 0;
+                for (i, c) in t.char_indices() {
+                    end = i + c.len_utf8();
+                    if c.is_alphanumeric() {
+                        break;
+                    }
+                }
+                if end > 0 {
+                    let font = family.pick(r.emphasis.italic || style.italic, false);
+                    cap = Some((t[..end].to_string(), font));
+                    r.text = t[end..].to_string();
+                }
+            }
+            &owned[..]
+        } else {
+            runs
+        };
         let mut text_runs: Vec<TextRun> = runs
             .iter()
             .map(|r| self.text_run(r, style, family, &mut links, &mut missing))
@@ -530,9 +606,22 @@ impl Ctx<'_> {
             language,
         };
         let measure = (width - style.right_indent.0).max(1.0);
-        let lines = self.compose(cache, &spec, measure);
         let leading = style.leading.0;
         let baseline = self.ascent(family, style.font_size.0);
+        // Size the cap so its cap height spans `cap_lines` lines of text.
+        let cap = cap.map(|(text, font)| {
+            let f = self.book.get(font);
+            let ratio = (f.cap_height.max(1) as f64 / f.units_per_em as f64).max(0.5);
+            let body_cap = style.font_size.0 * ratio;
+            let size = ((cap_lines as f64 - 1.0) * leading + body_cap) / ratio;
+            let shaped = self.book.shape(font, &text);
+            let w = f.to_pt(shaped.advance, size) + style.font_size.0 * 0.25;
+            (shaped, font, size, w)
+        });
+        let n_narrow = if cap.is_some() { cap_lines as usize } else { 0 };
+        let cap_w = cap.as_ref().map_or(0.0, |c| c.3);
+        let lines =
+            self.compose_narrow(cache, &spec, measure, n_narrow, (measure - cap_w).max(1.0));
         let links = Arc::new(links);
         (0..lines.len())
             .map(|idx| {
@@ -554,10 +643,34 @@ impl Ctx<'_> {
                         color: bg,
                     }));
                 }
+                if let (0, Some((shaped, font, size, _))) = (idx, &cap) {
+                    let frag = pm_text::paragraph::Fragment {
+                        x: left_indent,
+                        font: *font,
+                        size: *size,
+                        shaped: shaped.clone(),
+                        rise: 0.0,
+                        color: style.color,
+                        deco: 0,
+                        tag: 0,
+                    };
+                    pieces.push(Piece::Line {
+                        lines: Arc::new(vec![Line {
+                            fragments: vec![frag],
+                            width: cap_w,
+                            ratio: 0.0,
+                            hyphenated: false,
+                        }]),
+                        idx: 0,
+                        dx,
+                        baseline: baseline + (cap_lines as f64 - 1.0) * leading,
+                        links: Arc::new(Vec::new()),
+                    });
+                }
                 pieces.push(Piece::Line {
                     lines: lines.clone(),
                     idx,
-                    dx,
+                    dx: if idx < n_narrow { dx + cap_w } else { dx },
                     baseline,
                     links: links.clone(),
                 });
@@ -608,6 +721,10 @@ struct Plan {
     keep_with_next: bool,
     break_before: bool,
     page_break: bool,
+    /// Start on a right-hand page (chapter openers).
+    start_recto: bool,
+    /// Space kept above the block at the top of a page (chapter sink).
+    sink: f64,
     /// Units repeated at the top of each continuation frame (table header rows).
     repeat: Vec<Unit>,
     heading: Option<(u8, String)>,
@@ -626,6 +743,8 @@ impl Plan {
             keep_with_next: false,
             break_before: false,
             page_break: false,
+            start_recto: false,
+            sink: 0.0,
             repeat: Vec::new(),
             heading: None,
             is_text: false,
@@ -675,11 +794,42 @@ fn plan_blocks(ctx: &Ctx, cache: &mut LayoutCache, blocks: &[Block]) -> Vec<Plan
         plan.space_before = style.space_before.0;
         plan.space_after = style.space_after.0;
         plan.keep_with_next = style.keep_with_next;
-        plan.break_before = style.break_before;
+        plan.break_before = style.break_before || style.start_recto;
+        plan.start_recto = style.start_recto;
+        plan.sink = style.sink.0;
+        if block.hidden {
+            // Editorial notes stay in the document but are not printed.
+            plans.push(plan);
+            continue;
+        }
         let width = ctx.width;
         match block.role {
             Role::PageBreak => {
                 plan.page_break = true;
+            }
+            Role::SceneBreak => {
+                // The ornament, centred, with a line of air above and below.
+                let body = &styles.body;
+                let orn = ParagraphStyle {
+                    align: pm_model::doc::Align::Center,
+                    first_line_indent: Pt::ZERO,
+                    hyphenate: false,
+                    ..body.clone()
+                };
+                plan.units = ctx.text_units(
+                    cache,
+                    &[Run::plain(ctx.doc.scene_break.clone())],
+                    &orn,
+                    0.0,
+                    0.0,
+                    None,
+                    width,
+                    0.0,
+                    None,
+                );
+                plan.breakable = vec![false; plan.units.len()];
+                plan.space_before = body.leading.0 * 0.6;
+                plan.space_after = body.leading.0 * 0.6;
             }
             Role::Table => {
                 if let Some(t) = &block.table {
@@ -775,7 +925,13 @@ fn plan_blocks(ctx: &Ctx, cache: &mut LayoutCache, blocks: &[Block]) -> Vec<Plan
                 } else {
                     style.first_line_indent.0
                 };
-                plan.units = ctx.text_units(
+                // Drop cap on the first paragraph after a heading that asks for one.
+                let cap_lines = match prev.filter(|_| block.role == Role::Paragraph) {
+                    Some(r @ Role::Heading(_)) => styles.for_role(r).drop_cap_lines,
+                    _ => 0,
+                };
+                let indent = if cap_lines >= 2 { 0.0 } else { indent };
+                plan.units = ctx.text_units_cap(
                     cache,
                     &block.runs,
                     style,
@@ -785,7 +941,24 @@ fn plan_blocks(ctx: &Ctx, cache: &mut LayoutCache, blocks: &[Block]) -> Vec<Plan
                     width,
                     0.0,
                     None,
+                    cap_lines,
                 );
+                if cap_lines >= 2 {
+                    // Keep the lines beside the cap together.
+                    let n = plan.units.len();
+                    plan.breakable = paragraph_breaks(
+                        n,
+                        style.orphans as usize,
+                        style.widows as usize,
+                        style.keep_together,
+                    );
+                    for i in 0..(cap_lines as usize).min(n).saturating_sub(1) {
+                        plan.breakable[i] = false;
+                    }
+                    plan.is_text = true;
+                    plans.push(plan);
+                    continue;
+                }
                 plan.breakable = paragraph_breaks(
                     plan.units.len(),
                     style.orphans as usize,
@@ -1469,6 +1642,25 @@ impl Placer<'_> {
         if plan.break_before && !self.new_page_start() {
             return false;
         }
+        if plan.start_recto
+            && self.fixed.is_none()
+            && self.setup.facing_pages
+            && self.cur.page % 2 == 1
+        {
+            // Leave the verso blank so the chapter opens on a right-hand page.
+            let page = self.cur.page;
+            loop {
+                if !self.advance() {
+                    return false;
+                }
+                if self.cur.page != page {
+                    break;
+                }
+            }
+        }
+        if plan.sink > 0.0 && self.cur.fresh && self.cur.col == 0 {
+            self.cur.used = self.cur.used.max(plan.sink);
+        }
         let n = plan.units.len();
         let mut i = 0;
         let mut first = true;
@@ -2018,7 +2210,7 @@ fn finish(
     let mut pages = placer.pages;
     let outline = placer.outline;
     if opts.folios {
-        add_folios(&mut pages, setup, book, fonts);
+        add_folios(&mut pages, setup, book, fonts, doc);
     }
     if opts.running_heads {
         add_running_heads(&mut pages, setup, book, fonts, doc, &outline);
@@ -2033,11 +2225,63 @@ fn finish(
 }
 
 /// Page numbers centred in the bottom margin (master-page item, STY-04).
-fn add_folios(pages: &mut [PageLayout], setup: &PageSetup, book: &FontBook, fonts: &Fonts) {
+fn add_folios(
+    pages: &mut [PageLayout],
+    setup: &PageSetup,
+    book: &FontBook,
+    fonts: &Fonts,
+    doc: &Document,
+) {
+    use pm_model::doc::Numbering;
     let size = 9.0;
     let font = fonts.serif.regular;
+    // Section of each page: the section of the first block on it, else the
+    // previous page's (MAN-02). Sections are ordered by their start block.
+    let order: HashMap<BlockId, usize> = doc
+        .stories
+        .first()
+        .map(|s| {
+            s.blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| (b.id, i))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut sections: Vec<(usize, &pm_model::doc::Section)> = doc
+        .sections
+        .iter()
+        .filter_map(|s| order.get(&s.start).map(|&i| (i, s)))
+        .collect();
+    sections.sort_by_key(|(i, _)| *i);
+    let mut current: Option<usize> = None;
+    let mut number = 0usize;
     for p in pages.iter_mut() {
-        let text = (p.index + 1).to_string();
+        let first = p.blocks.first().and_then(|b| order.get(&b.block)).copied();
+        if let Some(fi) = first {
+            let k = sections.iter().rposition(|(i, _)| *i <= fi);
+            if k != current {
+                if let Some(k) = k {
+                    if sections[k].1.restart {
+                        number = 0;
+                    }
+                }
+                current = k;
+            }
+        }
+        number += 1;
+        let style = current
+            .map(|k| sections[k].1.numbering)
+            .unwrap_or(Numbering::Arabic);
+        let text = match style {
+            Numbering::Arabic => number.to_string(),
+            Numbering::Roman => roman(number as u32),
+            Numbering::None => continue,
+        };
+        // Blank pages (left empty before a recto chapter) carry no folio.
+        if p.runs.is_empty() && p.images.is_empty() && p.shapes.is_empty() {
+            continue;
+        }
         let shaped = book.shape(font, &text);
         let w = book.get(font).to_pt(shaped.advance, size);
         let bottom_margin = setup.page_margins(p.index).bottom.0;
@@ -2973,5 +3217,106 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn manuscript_features_scene_breaks_hidden_recto_sink_dropcap_roman() {
+        use pm_model::doc::{Numbering, Section, SectionKind};
+        let mut st = StyleSheet::book(Pt(10.0));
+        st.headings[0].start_recto = true;
+        st.headings[0].sink = Pt(120.0);
+        st.headings[0].drop_cap_lines = 3;
+        let mut s0 = setup("A5");
+        s0.facing_pages = true;
+        let mut d = Document::new(s0, st);
+        let s = d.add_story();
+        let pre = d.push_block(s, Role::Heading(2), vec![Run::plain("Preface")]);
+        para(&mut d, s, "A short preface.");
+        let mut note = Block::new(
+            BlockId(0),
+            Role::Paragraph,
+            vec![Run::plain("TK check dates")],
+        );
+        note.hidden = true;
+        d.push(s, note);
+        let ch = d.push_block(s, Role::Heading(1), vec![Run::plain("One")]);
+        para(&mut d, s, &format!("Once upon a time. {LONG}"));
+        d.push_block(s, Role::SceneBreak, vec![]);
+        para(&mut d, s, LONG);
+        d.assign_ids();
+        d.sections = vec![
+            Section {
+                start: pre,
+                kind: SectionKind::Front,
+                numbering: Numbering::Roman,
+                restart: true,
+            },
+            Section {
+                start: ch,
+                kind: SectionKind::Body,
+                numbering: Numbering::Arabic,
+                restart: true,
+            },
+        ];
+        let (r, _, _) = run(&d);
+        let all: String = r
+            .pages
+            .iter()
+            .flat_map(|p| p.runs.iter())
+            .map(|g| g.shaped.text.as_str())
+            .collect();
+        assert!(!all.contains("TK"), "hidden note printed");
+        // Preface on page 1 (recto), chapter must start on page 3 (next recto): page 2 is blank.
+        let (cp, _) = r.find_block(ch).unwrap();
+        assert_eq!(cp % 2, 0, "chapter on a recto (even index)");
+        assert!(r.pages[1].runs.is_empty(), "blank verso before the chapter");
+        // Sink: the chapter heading sits low on its page.
+        let h = r.pages[cp]
+            .runs
+            .iter()
+            .find(|g| g.shaped.text == "One")
+            .unwrap();
+        assert!(h.y > r.pages[cp].margins.y + 120.0);
+        // Drop cap: a big "O" and the paragraph indented beside it.
+        let cap = r.pages[cp]
+            .runs
+            .iter()
+            .find(|g| g.shaped.text == "O")
+            .expect("drop cap");
+        assert!(cap.size > 25.0, "cap size {}", cap.size);
+        assert!(r.pages[cp]
+            .runs
+            .iter()
+            .any(|g| g.shaped.text.starts_with("nce")));
+        // Scene break ornament, centred.
+        let (pi, orn) = r
+            .pages
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| {
+                p.runs
+                    .iter()
+                    .find(|g| g.shaped.text.contains('*'))
+                    .map(|g| (i, g))
+            })
+            .expect("ornament");
+        let stars: Vec<f64> = r.pages[pi]
+            .runs
+            .iter()
+            .filter(|g| g.y == orn.y)
+            .map(|g| g.x)
+            .collect();
+        let mid = (stars.iter().cloned().fold(f64::MAX, f64::min)
+            + stars.iter().cloned().fold(f64::MIN, f64::max))
+            / 2.0;
+        let col = r.pages[pi].frames[0].rect;
+        assert!(
+            (mid - (col.x + col.w / 2.0)).abs() < 12.0,
+            "ornament centred: {mid} stars {stars:?} col {col:?}"
+        );
+        // Folios: i for the preface, none on the blank page, 1 for the chapter.
+        assert_eq!(r.pages[0].folio[0].shaped.text, "i");
+        assert!(r.pages[1].folio.is_empty());
+        assert_eq!(r.pages[cp].folio[0].shaped.text, "1");
     }
 }

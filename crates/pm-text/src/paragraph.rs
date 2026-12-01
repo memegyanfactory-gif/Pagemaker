@@ -734,8 +734,12 @@ pub fn compose(
                     stretch,
                     shrink,
                 } => {
-                    // The final fill glue never appears before the break position, so
-                    // applying the ratio is safe here.
+                    // The paragraph-ending fill glue (and forced-break fill) only
+                    // absorbs the slack of a last line; it must not count as
+                    // content, or centred/right-aligned last lines lose their shift.
+                    if *stretch >= 1e8 {
+                        continue;
+                    }
                     let adj = if ratio >= 0.0 {
                         ratio * stretch
                     } else {
@@ -1246,5 +1250,17 @@ mod tests {
         assert_eq!(first[0].shaped.text, "•");
         assert!(first[0].x < 20.0);
         assert!((first[1].x - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn centred_ornament_is_centred() {
+        let mut b = FontBook::default();
+        let fam = load_bundled_serif(&mut b).unwrap();
+        let mut s = spec(fam.regular, Align::Center, false);
+        s.runs = vec![TextRun::new("*\u{2003}*\u{2003}*", fam.regular)];
+        s.first_line_indent = 0.0;
+        let lines = compose(&b, &s, &|_| 300.0);
+        let xs: Vec<f64> = lines[0].fragments.iter().map(|f| f.x).collect();
+        assert!(xs[0] > 100.0, "{xs:?}");
     }
 }

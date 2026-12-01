@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use super::describe::PageBatch;
 
 /// Role names the model may use.
-pub const ROLE_NAMES: [&str; 9] = [
+pub const ROLE_NAMES: [&str; 10] = [
     "heading",
     "paragraph",
     "list_item",
@@ -23,6 +23,7 @@ pub const ROLE_NAMES: [&str; 9] = [
     "table",
     "figure",
     "page_break",
+    "scene_break",
 ];
 
 /// JSON schema for structured output (all fields required, no extras).
@@ -168,6 +169,7 @@ fn role_from(name: &str, level: Option<i64>, ordered: Option<bool>) -> Result<Ro
         "table" => Role::Table,
         "figure" => Role::Figure,
         "page_break" => Role::PageBreak,
+        "scene_break" => Role::SceneBreak,
         other => return Err(format!("unknown role \"{other}\"")),
     })
 }

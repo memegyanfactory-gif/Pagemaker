@@ -48,6 +48,8 @@ pub enum Role {
     Figure,
     /// Forced page break.
     PageBreak,
+    /// A scene break inside a chapter; drawn as the style pack's ornament (MAN-04).
+    SceneBreak,
 }
 
 impl Role {
@@ -70,6 +72,7 @@ impl Role {
             Role::Table => "Table".into(),
             Role::Figure => "Figure".into(),
             Role::PageBreak => "Page break".into(),
+            Role::SceneBreak => "Scene break".into(),
         }
     }
 }
@@ -236,6 +239,9 @@ pub struct Block {
     /// First number of an ordered list that restarts here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_start: Option<u32>,
+    /// Kept in the document but not printed (editorial notes, MAN-15).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hidden: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prov: Option<Provenance>,
 }
@@ -250,6 +256,7 @@ impl Block {
             figure: None,
             style: None,
             list_start: None,
+            hidden: false,
             prov: None,
         }
     }
@@ -360,6 +367,13 @@ pub struct ParagraphStyle {
     pub keep_with_next: bool,
     /// Never split this paragraph across frames.
     pub keep_together: bool,
+    /// Start on a right-hand (recto) page; a blank page is added if needed (MAN-04).
+    pub start_recto: bool,
+    /// Extra space above the paragraph at the top of a page (chapter sink),
+    /// kept even where space-before is normally dropped.
+    pub sink: Pt,
+    /// Drop cap: number of lines the initial letter spans (0 = none).
+    pub drop_cap_lines: u8,
     /// Always start in a new frame/page.
     pub break_before: bool,
     pub bold: bool,
@@ -434,6 +448,9 @@ impl Default for ParagraphStyle {
             hyphenate: true,
             keep_with_next: false,
             keep_together: false,
+            start_recto: false,
+            sink: Pt::ZERO,
+            drop_cap_lines: 0,
             break_before: false,
             bold: false,
             italic: false,
@@ -602,7 +619,7 @@ impl StyleSheet {
     pub fn for_role(&self, role: Role) -> &ParagraphStyle {
         match role {
             Role::Heading(l) => &self.headings[(l.clamp(1, 6) - 1) as usize],
-            Role::Paragraph | Role::PageBreak => &self.body,
+            Role::Paragraph | Role::PageBreak | Role::SceneBreak => &self.body,
             Role::ListItem { .. } => &self.list_item,
             Role::BlockQuote => &self.quote,
             Role::Caption | Role::Figure => &self.caption,
@@ -659,6 +676,42 @@ impl StyleSheet {
     }
 }
 
+fn default_ornament() -> String {
+    "*\u{2003}*\u{2003}*".into()
+}
+
+/// What part of a book a section is (MAN-02).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum SectionKind {
+    Front,
+    #[default]
+    Body,
+    Back,
+}
+
+/// Page-number style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum Numbering {
+    #[default]
+    Arabic,
+    /// i, ii, iii…
+    Roman,
+    /// No folio printed.
+    None,
+}
+
+/// A section starts at a block and runs to the next section (MAN-02, PAGE-23).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Section {
+    pub start: BlockId,
+    pub kind: SectionKind,
+    #[serde(default)]
+    pub numbering: Numbering,
+    /// Restart page numbers at 1 where the section starts.
+    #[serde(default)]
+    pub restart: bool,
+}
+
 /// Schema version written into the native file (FILE-04).
 pub const SCHEMA_VERSION: u32 = 1;
 
@@ -678,6 +731,12 @@ pub struct Document {
     /// Manually placed frames, images and shapes (presentation layer).
     #[serde(default)]
     pub items: Vec<crate::items::PageItem>,
+    /// Front matter / body / back matter with their own page numbering (MAN-02).
+    #[serde(default)]
+    pub sections: Vec<Section>,
+    /// Ornament printed for scene breaks.
+    #[serde(default = "default_ornament")]
+    pub scene_break: String,
     next_id: u64,
 }
 
@@ -692,6 +751,8 @@ impl Document {
             assets: Vec::new(),
             furniture: Furniture::default(),
             items: Vec::new(),
+            sections: Vec::new(),
+            scene_break: default_ornament(),
             next_id: 1,
         }
     }

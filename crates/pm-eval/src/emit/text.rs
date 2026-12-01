@@ -84,7 +84,7 @@ pub fn emit(doc: &Document) -> String {
                 wrap(&text, "    ", "    ", &mut out);
                 out.push('\n');
             }
-            Role::Table | Role::Figure | Role::PageBreak => {}
+            Role::Table | Role::Figure | Role::PageBreak | Role::SceneBreak => {}
             Role::Paragraph | Role::Caption => {
                 wrap(&text, "", "", &mut out);
                 out.push('\n');

@@ -244,6 +244,7 @@ impl Writer<'_> {
             }
             Role::Table => self.table(b),
             Role::PageBreak => self.para("", r#"<w:r><w:br w:type="page"/></w:r>"#),
+            Role::SceneBreak => self.para("", "<w:r><w:t>* * *</w:t></w:r>"),
         }
     }
 
