@@ -218,10 +218,16 @@ pub fn furniture(pages: &[(&[Line], f32)]) -> HashMap<(usize, usize), BlockKind>
                 BlockKind::Footer
             };
             let artifact = l.words.iter().all(|w| w.artifact);
+            // Alternating heads (book title on left pages, chapter on right
+            // pages) only appear on one side: count them against that side.
             let repeats = n >= 2
                 && counts
                     .get(&(top, furniture_key(&text)))
-                    .is_some_and(|p| p.len() >= need);
+                    .is_some_and(|p| {
+                        let one_side = p.iter().all(|&i| i % 2 == p[0] % 2);
+                        let need_side = ((n as f32 / 2.0) * 0.4).ceil().max(2.0) as usize;
+                        p.len() >= need || (one_side && p.len() >= need_side)
+                    });
             let key = furniture_key(&text);
             let echoes_heading = n >= 2
                 && l.size < 0.97 * median

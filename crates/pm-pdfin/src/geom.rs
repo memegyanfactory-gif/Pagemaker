@@ -251,21 +251,26 @@ pub fn raw_lines(content: &PageContent<'_>, fonts: &[FontInfo]) -> Vec<(Dir, Vec
         d.sort_by(|a, b| a.v.total_cmp(&b.v));
         // Cluster by baseline. The tolerance follows the larger glyph but is capped
         // so a drop cap does not swallow its neighbours.
-        let mut clusters: Vec<(f32, f32, Vec<&G<'_>>)> = Vec::new();
+        // Each cluster keeps the size-weighted mean of its baselines, so a
+        // glyph in another column cannot drag the reference down and chain two
+        // separate lines together (lines 10 pt apart at 7 pt stay apart).
+        let mut clusters: Vec<(f32, f32, f32, Vec<&G<'_>>)> = Vec::new();
         for g in d {
             let s = g.g.size;
             let joined = match clusters.last_mut() {
-                Some((vref, sref, members)) => {
+                Some((sum_v, sum_w, sref, members)) => {
                     // Follow the smaller glyph: a superscript (≈0.6 em, raised
                     // ≈0.35 em) still joins, but a big title in the next column
                     // cannot chain two body lines together.
+                    let vref = *sum_v / *sum_w;
                     let small = sref.min(s);
                     let tol = 0.6 * small;
-                    if (g.v - *vref).abs() <= tol {
-                        if s > *sref {
-                            *vref = g.v;
-                            *sref = s;
-                        }
+                    if (g.v - vref).abs() <= tol {
+                        // Superscripts and drop caps barely move the mean.
+                        let w = s * s;
+                        *sum_v += g.v * w;
+                        *sum_w += w;
+                        *sref = sref.max(s);
                         members.push(g);
                         true
                     } else {
@@ -275,10 +280,53 @@ pub fn raw_lines(content: &PageContent<'_>, fonts: &[FontInfo]) -> Vec<(Dir, Vec
                 None => false,
             };
             if !joined {
-                clusters.push((g.v, s, vec![g]));
+                clusters.push((g.v * s * s, s * s, s, vec![g]));
             }
         }
-        for (_, _, mut members) in clusters {
+        // Re-attach clusters made only of small raised note marks ("8", "*")
+        // to the line they touch: they are raised further than the baseline
+        // tolerance and would otherwise become one-character paragraphs.
+        let is_mark = |c: &(f32, f32, f32, Vec<&G<'_>>)| {
+            c.3.len() <= 3
+                && c.3.iter().all(|g| {
+                    let t = g.g.text.trim();
+                    !t.is_empty() && t.chars().all(|ch| ch.is_ascii_digit() || "*†‡§".contains(ch))
+                })
+        };
+        let mut i = 0;
+        while i < clusters.len() {
+            if !is_mark(&clusters[i]) {
+                i += 1;
+                continue;
+            }
+            let (mv, ms) = (clusters[i].0 / clusters[i].1, clusters[i].2);
+            let (mu0, mu1) = clusters[i]
+                .3
+                .iter()
+                .fold((f32::MAX, f32::MIN), |(a, b), g| (a.min(g.u), b.max(g.u + g.g.adv)));
+            let target = clusters
+                .iter()
+                .enumerate()
+                .filter(|(j, c)| {
+                    *j != i
+                        && c.2 > ms * 1.15
+                        && (c.0 / c.1 - mv).abs() <= 0.5 * c.2
+                        && c.3.iter().any(|g| {
+                            let end = g.u + g.g.adv;
+                            (mu0 - end).abs() <= 1.0 * c.2 || (g.u - mu1).abs() <= 1.0 * c.2
+                        })
+                })
+                .min_by(|a, b| (a.1 .0 / a.1 .1 - mv).abs().total_cmp(&(b.1 .0 / b.1 .1 - mv).abs()))
+                .map(|(j, _)| j);
+            if let Some(j) = target {
+                let moved = std::mem::take(&mut clusters[i].3);
+                clusters[j].3.extend(moved);
+                clusters.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        for (_, _, _, mut members) in clusters {
             members.sort_by(|a, b| a.u.total_cmp(&b.u));
             let words = make_words(&members, fonts);
             if !words.is_empty() {
@@ -385,7 +433,13 @@ pub fn split_lines(clusters: Vec<(Dir, Vec<Word>)>, gutters: &[(f32, f32)]) -> V
                         let hi = w.bb[0].min(g1);
                         hi - lo >= 0.5 * (g1 - g0).min(6.0)
                     });
-                if crosses || gap > 2.5 * s {
+                // A footnote mark hanging just past the measure of a justified
+                // line belongs to that line, even though it pokes into the gutter.
+                let note_mark = gap < 0.6 * s
+                    && w.size < 0.85 * prev.size
+                    && w.text.chars().all(|c| c.is_ascii_digit() || "*†‡§".contains(c))
+                    && w.text.chars().count() <= 3;
+                if (crosses && !note_mark) || gap > 2.5 * s {
                     lines.push(finish_line(std::mem::take(&mut cur), dir));
                 }
             }
@@ -393,6 +447,58 @@ pub fn split_lines(clusters: Vec<(Dir, Vec<Word>)>, gutters: &[(f32, f32)]) -> V
         }
         if !cur.is_empty() {
             lines.push(finish_line(cur, dir));
+        }
+    }
+    attach_note_marks(lines)
+}
+
+/// A line that is only a small raised note mark ("8", "*") is folded into the
+/// line it touches; justified text can push the mark into the gutter, where it
+/// lands in a neighbouring column's baseline cluster.
+fn attach_note_marks(mut lines: Vec<Line>) -> Vec<Line> {
+    let is_mark = |l: &Line| {
+        l.words.len() == 1 && {
+            let t = l.words[0].text.trim();
+            !t.is_empty()
+                && t.chars().count() <= 3
+                && t.chars().all(|c| c.is_ascii_digit() || "*†‡§".contains(c))
+        }
+    };
+    let mut i = 0;
+    while i < lines.len() {
+        if !is_mark(&lines[i]) {
+            i += 1;
+            continue;
+        }
+        let m = &lines[i];
+        let (mx0, mv, ms, mdir) = (m.bb[0], m.v, m.size, m.dir);
+        let target = lines
+            .iter()
+            .enumerate()
+            .filter(|(j, l)| {
+                *j != i
+                    && l.dir == mdir
+                    && l.size > ms * 1.15
+                    && (l.v - mv).abs() <= 0.6 * l.size
+                    && (mx0 - l.bb[2]).abs() <= 1.0 * l.size
+            })
+            .min_by(|a, b| (a.1.v - mv).abs().total_cmp(&(b.1.v - mv).abs()))
+            .map(|(j, _)| j);
+        match target {
+            Some(j) => {
+                let mut w = lines.remove(i).words.remove(0);
+                w.space_before = false;
+                let j = if j > i { j - 1 } else { j };
+                let words = std::mem::take(&mut lines[j].words);
+                let dir = lines[j].dir;
+                let mut words = words;
+                words.push(w);
+                let col = lines[j].col;
+                let mut l = finish_line(words, dir);
+                l.col = col;
+                lines[j] = l;
+            }
+            None => i += 1,
         }
     }
     lines
