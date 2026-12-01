@@ -519,6 +519,7 @@ fn manuscript_typeset_flow() {
             "* * *\n\nMorning came slowly over the water. [TK: check the tide tables]\n\n",
         );
     }
+    text.push_str("She wrote an e-mail, then another email, then a last email.\n\n");
     text.push_str("Acknowledgements\n\nThanks to the first readers.\n");
     h.state_mut()
         .import_bytes(text.into_bytes(), std::path::PathBuf::from("lantern.txt"));
@@ -577,6 +578,17 @@ fn manuscript_typeset_flow() {
         "dashes"
     );
     shot(&mut h, "22-typeset-done");
+    assert!(!h.state().variants.is_empty(), "e-mail / email reported");
+    h.get_by_label("Use email").click();
+    h.run_steps(4);
+    let all: String = h.state().doc.stories[0]
+        .blocks
+        .iter()
+        .map(|x| x.text())
+        .collect();
+    assert!(!all.contains("e-mail"));
+    // Undo the consistency fix so the next undo restores the typesetting.
+    key(&mut h, Key::Z, Modifiers::COMMAND);
     // One undo step restores everything.
     key(&mut h, Key::Z, Modifiers::COMMAND);
     assert!(h.state().doc.stories[0]

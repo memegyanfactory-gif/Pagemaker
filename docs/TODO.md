@@ -17,7 +17,7 @@
 > - `pm-pdfin` — pure-Rust PDF importer (19 tests); `pm-eval` — synthetic 62-document corpus, accuracy metrics (`docs/eval.md`), page-size matrix, fuzzing, perf budgets
 > - Manual layout: text frames with threading, shapes, image frames, move/resize, jump-over text wrap (`pm-model/src/items.rs`)
 > - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
-> - Tests: **253 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
+> - Tests: **255 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
 >
 > **Manuscript autopilot in progress** (section MAN below, plan in `docs/ai-manuscript-plan.md`): offline part done (Typeset sheet, 10 house styles, rule-based detection, chapter openers, sections) and the AI part is wired: `pm-ai/src/manuscript.rs` labels inline meaning (foreign words, titles, terms, thoughts, emphasis) as character styles, suggests glosses reviewed in the Design tab (accepted = footnote), and researches a genre's conventions online with web search. Next: block semantics (MAN-12), consistency (MAN-16), pack editor (MAN-22), notes policy (MAN-24), canvas suggestion marks (MAN-52), glossary/TOC (MAN-31..34).
 >
@@ -278,7 +278,7 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 - [x] **MAN-13** Inline semantics as offset ranges mapped to character styles; validator: offsets in range, no overlaps conflicting, text unchanged. — ✅ DONE: spans become character styles (Foreign/Title/Term/Thought/Emphasis) in one undo step; validator: block in batch, substring present, no overlaps, whole-paragraph spans rejected, text never changed; existing styles/links/notes/lead-ins are left alone
 - [ ] **MAN-14** Gloss suggestions: term, offset, a draft definition, and placement (footnote, endnote or glossary); never inserted without acceptance. — ◐ PARTIAL: gloss suggestions (term + draft definition) listed in the Design tab with Add as footnote / Skip / Add all; never inserted without acceptance (AddNote + reference after the term). Endnote/glossary placement not yet
 - [ ] **MAN-15** Editorial markers and comments detection; kept out of print. — ◐ PARTIAL: rules hide [TK], [TBD], [insert …], NOTE TO EDITOR, {{…}} paragraphs (`Block.hidden`) and list them in the report; AI version not yet
-- [ ] **MAN-16** Consistency suggestions (AI-24 subset).
+- [ ] **MAN-16** Consistency suggestions (AI-24 subset). — ◐ PARTIAL: rules version: pm-import/src/consistency.rs finds hyphenation (e-mail/email), British/American spelling (colour/color, -ise/-ize, centre/center…) and mid-sentence capitals (Internet/internet); listed in the manuscript report with "Use X" (replaces in place, keeps formatting, one undo step) / Ignore. No AI pass for names or numbers yet
 - [x] **MAN-17** Rules-only fallback: scene breaks, `CHAPTER n` patterns, `*word*` emphasis and common markers without AI. — ✅ DONE: pm-import/src/manuscript.rs: scene breaks, Chapter/Part lines (words, digits, roman), title line, front/back matter, editorial markers, sections
 
 **Style**

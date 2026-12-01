@@ -812,6 +812,31 @@ impl App {
                             }
                         });
                     }
+                    if !self.variants.is_empty() {
+                        ui.add_space(6.0);
+                        section_title(ui, "Written more than one way", &pal);
+                        let mut action: Option<(usize, Option<String>)> = None;
+                        for (i, v) in self.variants.iter().enumerate() {
+                            ui.label(RichText::new(v.line()).small());
+                            ui.horizontal_wrapped(|ui| {
+                                for (f, _) in &v.forms {
+                                    if small_button(ui, &format!("Use {f}"), &pal).clicked() {
+                                        action = Some((i, Some(f.clone())));
+                                    }
+                                }
+                                if small_button(ui, "Ignore", &pal).clicked() {
+                                    action = Some((i, None));
+                                }
+                            });
+                        }
+                        match action {
+                            Some((i, Some(f))) => self.unify_variant(i, f),
+                            Some((i, None)) => {
+                                self.variants.remove(i);
+                            }
+                            None => {}
+                        }
+                    }
                     if self.ai.is_configured()
                         && self.job.is_none()
                         && small_button(ui, "AI: read inline meaning again", &pal).clicked()

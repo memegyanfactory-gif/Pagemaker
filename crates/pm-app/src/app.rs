@@ -174,6 +174,8 @@ pub struct App {
     pub(crate) manuscript_report: Vec<String>,
     /// Gloss suggestions waiting for review (MAN-13).
     pub(crate) glosses: Vec<pm_ai::manuscript::Gloss>,
+    /// Words written more than one way (MAN-16).
+    pub(crate) variants: Vec<pm_import::consistency::Variant>,
     /// Installed font families, scanned on a worker thread at start-up.
     pub(crate) system_fonts: Arc<Mutex<Option<Vec<String>>>>,
     pub(crate) missing_fonts: Vec<String>,
@@ -282,6 +284,7 @@ impl App {
             typeset: None,
             manuscript_report: Vec::new(),
             glosses: Vec::new(),
+            variants: Vec::new(),
             system_fonts: {
                 let slot = Arc::new(Mutex::new(None));
                 let s2 = slot.clone();
@@ -2023,6 +2026,7 @@ impl App {
         }
         self.manuscript_report = report;
         self.glosses.clear();
+        self.variants = pm_import::consistency::check(&self.doc);
         self.right_tab = 0;
         self.canvas.fit_requested = true;
         self.notify(format!("Typeset as {}", pack.name));
@@ -2160,6 +2164,17 @@ impl App {
             "Glossary with {n} entr{} at the back",
             if n == 1 { "y" } else { "ies" }
         ));
+    }
+
+    /// Use one form of an inconsistently written word everywhere (MAN-16).
+    pub(crate) fn unify_variant(&mut self, i: usize, keep: String) {
+        if i >= self.variants.len() {
+            return;
+        }
+        let v = self.variants.remove(i);
+        let cmd = pm_import::consistency::unify(&self.doc, &v, &keep);
+        self.apply("Consistent spelling", cmd);
+        self.notify(format!("\u{201c}{keep}\u{201d} used throughout"));
     }
 
     /// Add a live table of contents (MAN-32).

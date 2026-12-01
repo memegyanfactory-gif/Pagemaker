@@ -22,6 +22,7 @@
 //! | PDF | handled by `pm-pdfin` (returns an error here) |
 
 mod common;
+pub mod consistency;
 mod docx;
 mod html;
 mod image;
