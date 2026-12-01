@@ -407,3 +407,120 @@ fn tagged_pdf_has_a_structure_tree() {
     assert!(tags.iter().any(|t| t == "LBody"));
     assert!(tags.iter().any(|t| t == "Artifact"), "folio is an artifact");
 }
+
+fn lrect(x: f64, y: f64, w: f64, h: f64) -> pm_layout::Rect {
+    pm_layout::Rect { x, y, w, h }
+}
+
+/// `figure_doc` with a rounded rectangle, an ellipse and a line on page 1, and
+/// the figure's image cropped to its left half.
+fn shapes_doc() -> (Document, LayoutResult, FontBook) {
+    use pm_layout::{ShapeBox, ShapeKind};
+    let (d, mut r, book) = figure_doc(false);
+    let p = &mut r.pages[0];
+    p.shapes.push(ShapeBox {
+        kind: ShapeKind::Rect { radius: 6.0 },
+        rect: lrect(40.0, 40.0, 100.0, 50.0),
+        fill: Some([200, 30, 30]),
+        stroke: Some(([0, 0, 0], 1.5)),
+    });
+    p.shapes.push(ShapeBox {
+        kind: ShapeKind::Ellipse,
+        rect: lrect(160.0, 40.0, 60.0, 40.0),
+        fill: Some([30, 30, 200]),
+        stroke: None,
+    });
+    p.shapes.push(ShapeBox {
+        kind: ShapeKind::Line { rising: true },
+        rect: lrect(40.0, 100.0, 100.0, 20.0),
+        fill: Some([1, 2, 3]),
+        stroke: Some(([0, 120, 0], 2.0)),
+    });
+    let im = r
+        .pages
+        .iter_mut()
+        .flat_map(|p| p.images.iter_mut())
+        .next()
+        .expect("figure image");
+    im.clip = lrect(im.rect.x, im.rect.y, im.rect.w / 2.0, im.rect.h);
+    (d, r, book)
+}
+
+#[test]
+fn shapes_and_clipped_images_are_drawn() {
+    let (d, r, book) = shapes_doc();
+    let img_page = r.pages.iter().position(|p| !p.images.is_empty()).unwrap();
+    let ph = r.pages[img_page].height;
+    let im = r.pages[img_page].images[0];
+    let bytes = export_document(&d, &r, &book, &PdfOptions::default());
+    let pages = contents(&bytes);
+    let c = &pages[0];
+    let lines: Vec<&str> = c.lines().collect();
+    // Rounded rect: four corner curves; ellipse: four more.
+    assert!(lines.iter().filter(|l| l.ends_with(" c")).count() >= 8);
+    assert!(lines.contains(&"B"), "rounded rect filled and stroked: {c}");
+    assert!(lines.contains(&"f"), "ellipse filled");
+    assert!(lines.contains(&"S"), "line stroked");
+    assert!(lines.contains(&"1.5 w") && lines.contains(&"2 w"));
+    assert!(lines.iter().any(|l| l.ends_with(" RG")), "stroke colour");
+    // Shapes come before the text.
+    let first_shape = c.find(" c\n").unwrap();
+    let first_text = c.find("BT").unwrap();
+    assert!(first_shape < first_text);
+    // The cropped image: clip path with the clip rectangle, inside q/Q.
+    let c = &pages[img_page];
+    let clip = format!(
+        "{} {} {} {} re\nW\nn",
+        im.clip.x as f32,
+        (ph - im.clip.y - im.clip.h) as f32,
+        im.clip.w as f32,
+        im.clip.h as f32
+    );
+    let at = c.find(&clip).unwrap_or_else(|| panic!("{clip} in {c}"));
+    let q = c[..at].rfind("q\n").unwrap();
+    let do_ = c[at..].find(" Do").unwrap() + at;
+    let end = c[do_..].find('Q').unwrap() + do_;
+    assert!(q < at && at < do_ && do_ < end);
+    // Still a valid file that draws the image.
+    let t = extract(bytes);
+    assert_eq!(t.iter().map(|p| p.images).sum::<usize>(), 1);
+}
+
+#[test]
+fn shapes_follow_cmyk_and_tagging() {
+    let (d, r, book) = shapes_doc();
+    let bytes = export_document(
+        &d,
+        &r,
+        &book,
+        &PdfOptions {
+            color: PdfColor::Cmyk,
+            tagged: true,
+            ..PdfOptions::default()
+        },
+    );
+    let c = &contents(&bytes)[0];
+    assert!(!c.contains(" rg") && !c.contains(" RG"), "no RGB left: {c}");
+    assert!(c.lines().any(|l| l.ends_with(" K")), "CMYK stroke");
+    // The shapes sit in an Artifact before the first text.
+    let art = c.find("/Artifact").unwrap();
+    assert!(art < c.find(" c\n").unwrap());
+    assert!(c.find(" c\n").unwrap() < c.find("BT").unwrap());
+}
+
+#[test]
+fn export_is_reproducible() {
+    let (d, r, book) = figure_doc(true);
+    let a = export_document(&d, &r, &book, &PdfOptions::default());
+    let b = export_document(&d, &r, &book, &PdfOptions::default());
+    assert!(a == b);
+    assert!(!String::from_utf8_lossy(&a).contains("/CreationDate"));
+    let x4 = PdfOptions {
+        standard: PdfStandard::X4,
+        timestamp: Some(TS),
+        ..PdfOptions::default().with_printer_marks(true)
+    };
+    let a = export_document(&d, &r, &book, &x4);
+    let b = export_document(&d, &r, &book, &x4);
+    assert!(a == b, "PDF/X with a fixed date is reproducible");
+}

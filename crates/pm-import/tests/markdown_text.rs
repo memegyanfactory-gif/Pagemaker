@@ -207,6 +207,23 @@ fn text_paragraphs_from_blank_lines_and_wrapped_lines() {
 }
 
 #[test]
+fn text_capitals_headings_rank_below_underlined_ones() {
+    let src = "Title Here\n==========\n\nIntro text.\n\nA Section\n---------\n\nSome text.\n\nA SUBSECTION\n\nMore text.\n";
+    let imp = import(src.as_bytes(), "x.txt");
+    assert_eq!(
+        roles(&imp.doc),
+        vec![
+            Role::Heading(1),
+            Role::Paragraph,
+            Role::Heading(2),
+            Role::Paragraph,
+            Role::Heading(3),
+            Role::Paragraph
+        ]
+    );
+}
+
+#[test]
 fn text_without_hard_wraps_is_one_paragraph_per_line() {
     let long = "word ".repeat(40);
     let src = format!("{long}\n{long}\n{long}\n");

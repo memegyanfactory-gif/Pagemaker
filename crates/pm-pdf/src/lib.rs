@@ -29,7 +29,7 @@ use pdf_writer::types::{
     ActionType, AnnotationType, OutputIntentSubtype, PageMode, TabOrder, TrappingStatus,
 };
 use pdf_writer::{Content, Date, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
-use pm_layout::{GlyphRun, LayoutResult, PageLayout};
+use pm_layout::{GlyphRun, LayoutResult, PageLayout, ShapeBox, ShapeKind};
 use pm_model::doc::{Asset, AssetId, Document};
 use pm_text::font::{FontBook, FontId};
 
@@ -91,7 +91,10 @@ pub struct PdfOptions {
     /// Write a structure tree (tagged PDF, EXP-27). Roles come from the
     /// document when exported with [`export_document`].
     pub tagged: bool,
-    /// Creation time, seconds since the Unix epoch (UTC); `None` = now.
+    /// Creation time, seconds since the Unix epoch (UTC). `None` leaves the
+    /// dates out of the document information, so the same layout always gives
+    /// the same bytes; PDF/X-4 (whose XMP requires dates) and page-info marks
+    /// then use the current time. Set it for reproducible PDF/X output.
     pub timestamp: Option<i64>,
 }
 
@@ -236,6 +239,156 @@ impl Paint {
             }
         }
     }
+
+    fn stroke(&mut self, content: &mut Content, c: [u8; 3]) {
+        match &mut self.cmyk {
+            Some(cv) => {
+                let [c, m, y, k] = cv.flat(c);
+                content.set_stroke_cmyk(c, m, y, k);
+            }
+            None => {
+                content.set_stroke_rgb(
+                    c[0] as f32 / 255.0,
+                    c[1] as f32 / 255.0,
+                    c[2] as f32 / 255.0,
+                );
+            }
+        }
+    }
+}
+
+/// Kappa for approximating a quarter circle with one cubic Bezier.
+const KAPPA: f64 = 0.552_284_8;
+
+/// Append the path of a page-item shape (top-down page coordinates, page
+/// height `ph`) to `content`.
+fn shape_path(content: &mut Content, sh: &ShapeBox, ph: f64) {
+    let r = sh.rect;
+    let (x, w, h) = (r.x, r.w.max(0.0), r.h.max(0.0));
+    // Bottom edge in PDF coordinates (y up).
+    let y = ph - r.y - h;
+    let f = |v: f64| v as f32;
+    match sh.kind {
+        ShapeKind::Rect { radius } => {
+            let rad = radius.min(w / 2.0).min(h / 2.0).max(0.0);
+            if rad > 0.0 {
+                let k = rad * KAPPA;
+                let (x1, y1) = (x + w, y + h);
+                content.move_to(f(x + rad), f(y));
+                content.line_to(f(x1 - rad), f(y));
+                content.cubic_to(
+                    f(x1 - rad + k),
+                    f(y),
+                    f(x1),
+                    f(y + rad - k),
+                    f(x1),
+                    f(y + rad),
+                );
+                content.line_to(f(x1), f(y1 - rad));
+                content.cubic_to(
+                    f(x1),
+                    f(y1 - rad + k),
+                    f(x1 - rad + k),
+                    f(y1),
+                    f(x1 - rad),
+                    f(y1),
+                );
+                content.line_to(f(x + rad), f(y1));
+                content.cubic_to(
+                    f(x + rad - k),
+                    f(y1),
+                    f(x),
+                    f(y1 - rad + k),
+                    f(x),
+                    f(y1 - rad),
+                );
+                content.line_to(f(x), f(y + rad));
+                content.cubic_to(f(x), f(y + rad - k), f(x + rad - k), f(y), f(x + rad), f(y));
+                content.close_path();
+            } else {
+                content.rect(f(x), f(y), f(w), f(h));
+            }
+        }
+        ShapeKind::Ellipse => {
+            let (rx, ry) = (w / 2.0, h / 2.0);
+            let (cx, cy) = (x + rx, y + ry);
+            let (kx, ky) = (rx * KAPPA, ry * KAPPA);
+            content.move_to(f(cx + rx), f(cy));
+            content.cubic_to(
+                f(cx + rx),
+                f(cy + ky),
+                f(cx + kx),
+                f(cy + ry),
+                f(cx),
+                f(cy + ry),
+            );
+            content.cubic_to(
+                f(cx - kx),
+                f(cy + ry),
+                f(cx - rx),
+                f(cy + ky),
+                f(cx - rx),
+                f(cy),
+            );
+            content.cubic_to(
+                f(cx - rx),
+                f(cy - ky),
+                f(cx - kx),
+                f(cy - ry),
+                f(cx),
+                f(cy - ry),
+            );
+            content.cubic_to(
+                f(cx + kx),
+                f(cy - ry),
+                f(cx + rx),
+                f(cy - ky),
+                f(cx + rx),
+                f(cy),
+            );
+            content.close_path();
+        }
+        ShapeKind::Line { rising } => {
+            if rising {
+                content.move_to(f(x), f(y));
+                content.line_to(f(x + w), f(y + h));
+            } else {
+                content.move_to(f(x), f(y + h));
+                content.line_to(f(x + w), f(y));
+            }
+        }
+    }
+}
+
+/// Fill and/or stroke a page-item shape.
+fn draw_shape(content: &mut Content, paint: &mut Paint, sh: &ShapeBox, ph: f64) {
+    let line = matches!(sh.kind, ShapeKind::Line { .. });
+    let fill = sh.fill.filter(|_| !line);
+    let stroke = sh.stroke.filter(|(_, w)| *w > 0.0);
+    if fill.is_none() && stroke.is_none() {
+        return;
+    }
+    content.save_state();
+    if let Some(c) = fill {
+        paint.fill(content, c);
+    }
+    if let Some((c, w)) = stroke {
+        paint.stroke(content, c);
+        content.set_line_width(w as f32);
+    }
+    shape_path(content, sh, ph);
+    match (fill.is_some(), stroke.is_some()) {
+        (true, true) => {
+            content.fill_nonzero_and_stroke();
+        }
+        (true, false) => {
+            content.fill_nonzero();
+        }
+        _ => {
+            content.stroke();
+        }
+    }
+    content.restore_state();
 }
 
 pub(crate) struct Ids(i32);
@@ -379,6 +532,8 @@ fn write(
     let pages =
         &layout.pages[first.min(layout.pages.len())..last.max(first).min(layout.pages.len())];
 
+    // Dates are written only when fixed by the caller, or when required.
+    let dated = opts.timestamp.is_some() || x4;
     let timestamp = opts.timestamp.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -560,6 +715,14 @@ fn write(
         // Move the origin to the trim box's bottom-left corner.
         content.transform([1.0, 0.0, 0.0, 1.0, ox as f32, oy as f32]);
         let ph = page.height;
+        // Same order as the screen renderer: shapes, rects, images, text.
+        if !page.shapes.is_empty() {
+            tagger.artifact(&mut content);
+            for sh in &page.shapes {
+                draw_shape(&mut content, &mut paint, sh, ph);
+            }
+            tagger.end(&mut content);
+        }
         if !page.rects.is_empty() {
             tagger.artifact(&mut content);
             for r in &page.rects {
@@ -580,6 +743,21 @@ fn write(
                 transparent |= *masked;
                 tagger.image(&mut content, page, im);
                 content.save_state();
+                let c = im.clip;
+                let clipped = c.x > im.rect.x + 0.01
+                    || c.y > im.rect.y + 0.01
+                    || c.right() < im.rect.right() - 0.01
+                    || c.bottom() < im.rect.bottom() - 0.01;
+                if clipped {
+                    content.rect(
+                        c.x as f32,
+                        (ph - c.y - c.h) as f32,
+                        c.w.max(0.0) as f32,
+                        c.h.max(0.0) as f32,
+                    );
+                    content.clip_nonzero();
+                    content.end_path();
+                }
                 content.transform([
                     im.rect.w as f32,
                     0.0,
@@ -672,7 +850,9 @@ fn write(
         fonts.finish();
         if !image_refs.is_empty() {
             let mut xo = res.x_objects();
-            for (r, name, _) in image_refs.values() {
+            let mut sorted: Vec<_> = image_refs.values().collect();
+            sorted.sort_by_key(|(r, _, _)| r.get());
+            for (r, name, _) in sorted {
                 xo.pair(Name(name.as_bytes()), *r);
             }
             xo.finish();
@@ -872,9 +1052,10 @@ fn write(
     let mut di = pdf.document_info(info);
     di.title(TextStr(&opts.title))
         .producer(TextStr("pm"))
-        .creator(TextStr("pm"))
-        .creation_date(date)
-        .modified_date(date);
+        .creator(TextStr("pm"));
+    if dated {
+        di.creation_date(date).modified_date(date);
+    }
     if !opts.author.is_empty() {
         di.author(TextStr(&opts.author));
     }
@@ -898,7 +1079,7 @@ fn write_run(
     run: &GlyphRun,
     page_h: f64,
     book: &FontBook,
-    refs: &HashMap<FontId, Embedded>,
+    refs: &BTreeMap<FontId, Embedded>,
 ) {
     let Some(emb) = refs.get(&run.font) else {
         return;

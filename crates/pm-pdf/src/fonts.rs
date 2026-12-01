@@ -72,8 +72,8 @@ pub(crate) fn write_fonts(
     book: &FontBook,
     used: &UsedGlyphs,
     subset: bool,
-) -> (HashMap<FontId, Embedded>, usize) {
-    let mut out = HashMap::new();
+) -> (BTreeMap<FontId, Embedded>, usize) {
+    let mut out = BTreeMap::new();
     let mut total = 0;
     for (k, (fid, glyph_text)) in used.iter().enumerate() {
         let font = book.get(*fid);

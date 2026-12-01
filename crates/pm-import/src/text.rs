@@ -290,11 +290,23 @@ pub(crate) fn import(
     let part = has(HeadKind::Part);
     let chapter = has(HeadKind::Chapter);
     let chapter_level = if part { 2 } else { 1 };
+    // Underlined headings (`===` level 1, `---` level 2) are explicit markup:
+    // a capitals line ranks below the deepest of them.
+    let deepest_underline = pieces
+        .iter()
+        .filter_map(|p| match p {
+            Piece::Heading(_, HeadKind::Underlined(l)) => Some(*l),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
     let caps_level = if part || chapter {
         chapter_level + 1
     } else {
         1
-    };
+    }
+    .max(deepest_underline + 1)
+    .min(6);
 
     let mut blocks = Vec::new();
     let mut values = Vec::new();
