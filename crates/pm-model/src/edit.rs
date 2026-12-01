@@ -55,6 +55,9 @@ pub enum Command {
     SetSections(Vec<crate::doc::Section>),
     /// Set or remove the generated table of contents.
     SetToc(Option<crate::doc::Toc>),
+    /// Set every note's kind (footnotes ↔ endnotes, MAN-24); the inverse
+    /// restores each note's previous kind.
+    SetNoteKinds(Vec<(crate::doc::NoteId, crate::doc::NoteKind)>),
     /// Add a page item (a zero id gets a fresh one).
     AddItem(Box<PageItem>),
     RemoveItem(ItemId),
@@ -200,6 +203,16 @@ impl Command {
                 Command::SetSections(std::mem::replace(&mut doc.sections, s))
             }
             Command::SetToc(t) => Command::SetToc(std::mem::replace(&mut doc.toc, t)),
+            Command::SetNoteKinds(kinds) => {
+                let mut old = Vec::with_capacity(kinds.len());
+                for (id, k) in kinds {
+                    if let Some(n) = doc.notes.iter_mut().find(|n| n.id == id) {
+                        old.push((id, n.kind));
+                        n.kind = k;
+                    }
+                }
+                Command::SetNoteKinds(old)
+            }
             Command::AddItem(mut item) => {
                 if item.id.0 == 0 {
                     item.id = ItemId(doc.fresh());
@@ -697,5 +710,53 @@ mod tests {
             c.sync_next_id(other);
             c
         }
+    }
+}
+
+/// Make every note a footnote or every note an endnote (MAN-24).
+pub fn all_notes_as(doc: &crate::doc::Document, kind: crate::doc::NoteKind) -> Command {
+    Command::SetNoteKinds(doc.notes.iter().map(|n| (n.id, kind)).collect())
+}
+
+#[cfg(test)]
+mod note_kind_tests {
+    use super::*;
+    use crate::doc::{Document, NoteKind, Role, Run, StyleSheet};
+    use crate::page::{find_preset, PageSetup};
+    use crate::units::Pt;
+
+    #[test]
+    fn notes_switch_and_undo() {
+        let mut d = Document::new(
+            PageSetup::for_preset(&find_preset("A5").unwrap()),
+            StyleSheet::book(Pt(10.0)),
+        );
+        let s = d.add_story();
+        let a = d.add_note(
+            NoteKind::Footnote,
+            vec![crate::doc::Block::new(
+                crate::doc::BlockId(0),
+                Role::Paragraph,
+                vec![Run::plain("One.")],
+            )],
+        );
+        let b = d.add_note(
+            NoteKind::Endnote,
+            vec![crate::doc::Block::new(
+                crate::doc::BlockId(0),
+                Role::Paragraph,
+                vec![Run::plain("Two.")],
+            )],
+        );
+        d.push_block(
+            s,
+            Role::Paragraph,
+            vec![Run::plain("x"), Run::note_ref(a), Run::note_ref(b)],
+        );
+        let inv = all_notes_as(&d, NoteKind::Endnote).apply(&mut d).unwrap();
+        assert!(d.notes.iter().all(|n| n.kind == NoteKind::Endnote));
+        inv.apply(&mut d).unwrap();
+        assert_eq!(d.notes[0].kind, NoteKind::Footnote);
+        assert_eq!(d.notes[1].kind, NoteKind::Endnote);
     }
 }

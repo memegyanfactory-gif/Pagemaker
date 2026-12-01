@@ -398,6 +398,14 @@ pub struct ParagraphStyle {
     /// Old-style figures (OpenType `onum`) where the font has them.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub oldstyle_figures: bool,
+    /// Set paragraphs with this many lines more or fewer than the optimum
+    /// (TeX's looseness; the polish pass uses -1 to pull back runt lines).
+    #[serde(default, skip_serializing_if = "is_zero_i8")]
+    pub looseness: i8,
+}
+
+fn is_zero_i8(v: &i8) -> bool {
+    *v == 0
 }
 
 /// How text lines up at a tab stop.
@@ -462,6 +470,7 @@ impl Default for ParagraphStyle {
             language: None,
             tabs: Vec::new(),
             oldstyle_figures: false,
+            looseness: 0,
         }
     }
 }

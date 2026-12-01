@@ -145,6 +145,8 @@ pub const DEFAULT_TAB_INTERVAL: f64 = 36.0;
 /// Everything the composer needs to set one paragraph.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParagraphSpec {
+    /// Lines more (positive) or fewer (negative) than the optimum (\looseness).
+    pub looseness: i8,
     pub runs: Vec<TextRun>,
     pub size: f64,
     pub align: Align,
@@ -162,6 +164,7 @@ pub struct ParagraphSpec {
 impl Default for ParagraphSpec {
     fn default() -> Self {
         ParagraphSpec {
+            looseness: 0,
             runs: Vec::new(),
             size: 10.0,
             align: Align::Left,
@@ -178,6 +181,7 @@ impl Default for ParagraphSpec {
 /// Hashes everything that affects composition (for paragraph caches, LAY-10).
 impl Hash for ParagraphSpec {
     fn hash<H: Hasher>(&self, h: &mut H) {
+        self.looseness.hash(h);
         self.runs.hash(h);
         self.size.to_bits().hash(h);
         (self.align as u8).hash(h);
@@ -692,7 +696,11 @@ pub fn compose(
     let items = build_items(book, spec);
     let indent = spec.left_indent;
     let measure = |i: usize| (line_width(i) - indent).max(1.0);
-    let breaks = break_lines(&items, &measure, &Params::default());
+    let params = Params {
+        looseness: spec.looseness as i32,
+        ..Params::default()
+    };
+    let breaks = break_lines(&items, &measure, &params);
 
     let mut lines = Vec::with_capacity(breaks.len());
     let mut start = 0usize;

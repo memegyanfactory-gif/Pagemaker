@@ -14,6 +14,8 @@
 //! Composed paragraphs are cached by (content, style, width), so changing the
 //! page size only re-composes paragraphs whose measure changed (LAY-10, LAY-11).
 
+pub mod polish;
+
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -616,6 +618,7 @@ impl Ctx<'_> {
             .or_else(|| Some(self.doc.meta.language.clone()).filter(|l| !l.trim().is_empty()))
             .unwrap_or_else(|| "en".to_string());
         let spec = ParagraphSpec {
+            looseness: style.looseness,
             runs: text_runs,
             size: style.font_size.0,
             align: align_of(style.align),

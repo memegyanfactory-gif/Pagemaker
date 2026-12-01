@@ -580,6 +580,12 @@ fn manuscript_typeset_flow() {
         "title page carries no folio"
     );
     assert!(app.doc.toc.is_some(), "contents generated for 3 chapters");
+    assert!(
+        app.manuscript_report
+            .iter()
+            .any(|l| l.starts_with("Polish:")),
+        "polish reported"
+    );
     let printed: String = app
         .layout
         .pages

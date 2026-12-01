@@ -54,6 +54,9 @@ pub struct Params {
     pub line_penalty: f64,
     pub flagged_demerits: f64,
     pub fitness_demerits: f64,
+    /// TeX's \looseness: ask for this many lines more (or fewer, negative)
+    /// than the optimum, when an acceptable set of breaks allows it.
+    pub looseness: i32,
 }
 
 impl Default for Params {
@@ -66,6 +69,7 @@ impl Default for Params {
             line_penalty: 10.0,
             flagged_demerits: 10_000.0,
             fitness_demerits: 10_000.0,
+            looseness: 0,
         }
     }
 }
@@ -80,6 +84,11 @@ pub struct Break {
     /// True if the line ends with a hyphen.
     pub flagged: bool,
 }
+
+/// Candidate key: (fitness class, line count when looseness is asked for).
+type CandKey = (u8, usize);
+/// Candidate: (demerits, previous node, adjustment ratio).
+type Cand = (f64, usize, f64);
 
 #[derive(Debug, Clone, Copy)]
 struct Node {
@@ -165,8 +174,9 @@ fn run_pass<T>(
         };
 
         if is_break {
-            // Best new candidate per fitness class: (demerits, node index, ratio).
-            let mut best: [Option<(f64, usize, f64)>; 4] = [None; 4];
+            // Best new candidate per fitness class (and per line count when a
+            // looseness is asked for): (demerits, node index, ratio).
+            let mut best: Vec<(CandKey, Cand)> = Vec::new();
             let mut i = 0;
             while i < active.len() {
                 let ni = active[i];
@@ -230,9 +240,14 @@ fn run_pass<T>(
                     d += p.fitness_demerits;
                 }
                 d += a.demerits;
-                let slot = &mut best[fitness as usize];
-                if slot.is_none_or(|(bd, _, _)| d < bd) {
-                    *slot = Some((d, ni, ratio));
+                let key = (fitness, if p.looseness != 0 { a.line } else { 0 });
+                match best.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, slot)) => {
+                        if d < slot.0 {
+                            *slot = (d, ni, ratio);
+                        }
+                    }
+                    None => best.push((key, (d, ni, ratio))),
                 }
             }
 
@@ -257,12 +272,12 @@ fn run_pass<T>(
                     }
                 }
             }
-            for (fit, cand) in best.iter().enumerate() {
-                if let Some((d, prev, ratio)) = *cand {
+            for &((fit, _), (d, prev, ratio)) in &best {
+                {
                     nodes.push(Node {
                         position: b,
                         line: nodes[prev].line + 1,
-                        fitness: fit as u8,
+                        fitness: fit,
                         total_width: tw,
                         total_stretch: ty,
                         total_shrink: tz,
@@ -296,11 +311,31 @@ fn run_pass<T>(
 
     // The final forced break leaves only nodes created at the last item.
     let last = items.len() - 1;
-    let best = active
+    let finals: Vec<usize> = active
         .iter()
         .copied()
         .filter(|&n| nodes[n].position == last)
+        .collect();
+    let optimum = finals
+        .iter()
+        .copied()
         .min_by(|&x, &y| nodes[x].demerits.total_cmp(&nodes[y].demerits))?;
+    let best = if p.looseness == 0 {
+        optimum
+    } else {
+        // The line count closest to optimum + looseness, then fewest demerits.
+        let want = nodes[optimum].line as i64 + p.looseness as i64;
+        finals
+            .iter()
+            .copied()
+            .min_by(|&x, &y| {
+                let dx = (nodes[x].line as i64 - want).abs();
+                let dy = (nodes[y].line as i64 - want).abs();
+                dx.cmp(&dy)
+                    .then(nodes[x].demerits.total_cmp(&nodes[y].demerits))
+            })
+            .unwrap_or(optimum)
+    };
 
     let mut out = Vec::new();
     let mut cur = Some(best);
@@ -430,6 +465,42 @@ mod tests {
             .iter()
             .map(|b| b.ratio)
             .collect()
+    }
+
+    #[test]
+    fn looseness_takes_a_line_out_when_it_can() {
+        // 21 words of width 10 with generously shrinkable spaces in a 52-wide
+        // measure: the optimum sets 4 words a line (6 lines, the last holding
+        // one word); a line of 5 is acceptable, so 5 lines are possible.
+        let mut items = Vec::new();
+        for i in 0..21 {
+            if i > 0 {
+                items.push(Item::Glue {
+                    width: 3.0,
+                    stretch: 1.5,
+                    shrink: 3.0,
+                });
+            }
+            items.push(Item::Box {
+                width: 10.0,
+                content: i,
+            });
+        }
+        finish(&mut items);
+        let with = |looseness| {
+            break_lines(
+                &items,
+                &|_| 52.0,
+                &Params {
+                    looseness,
+                    ..Params::default()
+                },
+            )
+            .len()
+        };
+        assert_eq!(with(0), 6);
+        assert_eq!(with(-1), 5);
+        assert!(with(1) >= 6);
     }
 
     #[test]

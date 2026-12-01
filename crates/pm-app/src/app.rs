@@ -2151,13 +2151,22 @@ impl App {
             cmds.push(q);
         }
         let styled = pm_model::stylepack::apply(&scratch, &pack);
+        let _ = styled.clone().apply(&mut scratch);
+        cmds.push(styled);
         if d.contents {
-            let _ = styled.clone().apply(&mut scratch);
-            cmds.push(styled);
-            cmds.push(pm_model::stylepack::contents_command(&scratch, 1));
-        } else {
-            cmds.push(styled);
+            let c = pm_model::stylepack::contents_command(&scratch, 1);
+            let _ = c.clone().apply(&mut scratch);
+            cmds.push(c);
         }
+        // Deterministic polish on the typeset result (MAN-33), same undo step.
+        let (polish, polished) = pm_layout::polish::polish(
+            &scratch,
+            &self.book,
+            &self.fonts,
+            &FlowOptions::default(),
+            4,
+        );
+        cmds.push(polish);
         self.apply("Typeset manuscript", Command::Batch(cmds));
         let mut report = vec![format!(
             "Style: {} — {}",
@@ -2183,6 +2192,7 @@ impl App {
         self.manuscript_report = report;
         self.glosses.clear();
         self.variants = pm_import::consistency::check(&self.doc);
+        self.manuscript_report.extend(polished.lines());
         self.right_tab = 0;
         self.canvas.fit_requested = true;
         self.notify(format!("Typeset as {}", pack.name));
@@ -2393,6 +2403,25 @@ impl App {
                 None
             }
         }
+    }
+
+    /// Polish the layout (MAN-33): runt chapter endings are pulled back by
+    /// setting a few paragraphs one line tighter. A separate undo step.
+    pub(crate) fn polish(&mut self) {
+        self.finish_edit();
+        let (cmd, p) = pm_layout::polish::polish(
+            &self.doc,
+            &self.book,
+            &self.fonts,
+            &FlowOptions::default(),
+            4,
+        );
+        if !matches!(&cmd, Command::Batch(v) if v.is_empty()) {
+            self.apply("Polish", cmd);
+        }
+        self.manuscript_report
+            .retain(|l| !l.starts_with("Polish:") && !l.contains("chapter ending"));
+        self.manuscript_report.extend(p.lines());
     }
 
     /// Add a live table of contents (MAN-32).

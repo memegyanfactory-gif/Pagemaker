@@ -796,6 +796,42 @@ impl App {
         {
             self.open_typeset(None);
         }
+        // Notes policy (MAN-24): all footnotes or all endnotes, any time.
+        if !self.doc.notes.is_empty() {
+            use pm_model::doc::NoteKind;
+            let foot = self
+                .doc
+                .notes
+                .iter()
+                .filter(|n| n.kind == NoteKind::Footnote)
+                .count();
+            let end = self.doc.notes.len() - foot;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Notes ({})", self.doc.notes.len()))
+                        .small()
+                        .color(pal.muted),
+                );
+                if ui
+                    .selectable_label(end == 0, RichText::new("Footnotes").small())
+                    .on_hover_text("At the foot of the page that cites them")
+                    .clicked()
+                    && end > 0
+                {
+                    let cmd = pm_model::edit::all_notes_as(&self.doc, NoteKind::Footnote);
+                    self.apply("Notes as footnotes", cmd);
+                }
+                if ui
+                    .selectable_label(foot == 0, RichText::new("Endnotes").small())
+                    .on_hover_text("Gathered under \"Notes\" at the end of the book")
+                    .clicked()
+                    && foot > 0
+                {
+                    let cmd = pm_model::edit::all_notes_as(&self.doc, NoteKind::Endnote);
+                    self.apply("Notes as endnotes", cmd);
+                }
+            });
+        }
         if self.doc.toc.is_none()
             && self
                 .doc
@@ -882,6 +918,14 @@ impl App {
                         && small_button(ui, "AI: read inline meaning again", &pal).clicked()
                     {
                         self.start_understanding();
+                    }
+                    if small_button(ui, "Polish again", &pal)
+                        .on_hover_text(
+                            "Pull back chapter endings left with a line or two on a page",
+                        )
+                        .clicked()
+                    {
+                        self.polish();
                     }
                     ui.horizontal(|ui| {
                         if small_button(ui, "Undo typesetting", &pal).clicked() {
