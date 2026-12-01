@@ -33,6 +33,16 @@ pub struct TextEdit {
     pub group: String,
     /// Current selection as byte offsets into `buffer`.
     pub selection: Option<(usize, usize)>,
+    /// Caret (moving end) and anchor of the selection, byte offsets.
+    pub head: usize,
+    pub anchor: usize,
+    /// Selection (anchor, head) to push into the text field next frame.
+    pub pending: Option<(usize, usize)>,
+    /// Offset of the text field's own cursor from its top-left, so the hidden
+    /// field (and the IME window) sits at the caret on the page.
+    pub ime_shift: egui::Vec2,
+    /// A drag selection on the page is in progress.
+    pub dragging: bool,
 }
 
 /// Inline formatting actions on the editor selection.
@@ -167,6 +177,9 @@ pub struct App {
     /// 9-point reference for X/Y fields: (0..=2, 0..=2).
     pub(crate) ref_point: (u8, u8),
     pub(crate) editing: Option<TextEdit>,
+    /// Where each character of the edited block is on the page (UI-06).
+    pub(crate) caret: crate::caret::CaretMap,
+    caret_key: (u64, u64),
     pub(crate) flagged: Vec<BlockId>,
     pub(crate) review_notes: Vec<String>,
     pub(crate) report: Option<ImportReport>,
@@ -286,6 +299,8 @@ impl App {
             selected_item: None,
             ref_point: (0, 0),
             editing: None,
+            caret: crate::caret::CaretMap::default(),
+            caret_key: (0, 0),
             flagged: Vec::new(),
             review_notes: Vec::new(),
             report: None,
@@ -711,7 +726,111 @@ impl App {
             buffer: text,
             group: format!("text-{}-{}", block.0, self.generation),
             selection: None,
+            head: 0,
+            anchor: 0,
+            pending: None,
+            ime_shift: egui::Vec2::ZERO,
+            dragging: false,
         });
+    }
+
+    /// Rebuild the caret map when the edited block or the layout changed.
+    pub(crate) fn refresh_caret_map(&mut self) {
+        let Some(e) = &self.editing else {
+            return;
+        };
+        let key = (e.block.0, self.generation);
+        if key == self.caret_key && self.caret.block == Some(e.block) {
+            return;
+        }
+        let text = self
+            .doc
+            .block(e.block)
+            .map(|b| b.text())
+            .unwrap_or_default();
+        self.caret = crate::caret::CaretMap::build(&self.layout, &self.book, e.block, &text);
+        self.caret_key = key;
+    }
+
+    /// A click on the page while editing: put the caret there (or select the
+    /// word on a double-click; extend the selection with Shift).
+    pub(crate) fn caret_click(&mut self, page: usize, x: f64, y: f64, word: bool, shift: bool) {
+        self.refresh_caret_map();
+        let Some(off) = self.caret.nearest(page, x, y) else {
+            return;
+        };
+        if let Some(e) = &mut self.editing {
+            let off = off.min(e.buffer.len());
+            e.pending = Some(if word {
+                crate::caret::CaretMap::word_at(&e.buffer, off)
+            } else if shift {
+                (e.anchor, off)
+            } else {
+                (off, off)
+            });
+        }
+    }
+
+    /// Drag on the page: select text from where the drag started.
+    pub(crate) fn caret_drag(&mut self, page: usize, x: f64, y: f64, started: bool) {
+        if started {
+            let b = self.layout.block_at(page, x, y);
+            let editing = self.editing.as_ref().map(|e| e.block);
+            match b {
+                Some(b) if editing == Some(b) || self.canvas.tool == Tool::Text => {
+                    if editing != Some(b) {
+                        self.start_edit(b);
+                    }
+                }
+                _ => return,
+            }
+        }
+        if !started && !self.editing.as_ref().is_some_and(|e| e.dragging) {
+            return;
+        }
+        self.refresh_caret_map();
+        let Some(off) = self.caret.nearest(page, x, y) else {
+            return;
+        };
+        if let Some(e) = &mut self.editing {
+            let off = off.min(e.buffer.len());
+            if started {
+                e.dragging = true;
+                e.pending = Some((off, off));
+            } else {
+                e.pending = Some((e.anchor, off));
+            }
+        }
+    }
+
+    /// Caret and selection marks for the canvas.
+    pub(crate) fn caret_marks(&mut self) -> Vec<(usize, pm_layout::Rect, bool)> {
+        self.refresh_caret_map();
+        let Some(e) = &self.editing else {
+            return Vec::new();
+        };
+        let (a, h) = e.pending.unwrap_or((e.anchor, e.head));
+        if a != h {
+            return self
+                .caret
+                .selection_rects(a, h)
+                .into_iter()
+                .map(|(p, r)| (p, r, false))
+                .collect();
+        }
+        match self.caret.at(h) {
+            Some(s) => vec![(
+                s.page,
+                pm_layout::Rect {
+                    x: s.x,
+                    y: s.y - s.size * 0.85,
+                    w: 0.0,
+                    h: s.size * 1.1,
+                },
+                true,
+            )],
+            None => Vec::new(),
+        }
     }
 
     /// Push the edit buffer into the document (live, as one grouped undo step).
@@ -2455,7 +2574,13 @@ impl eframe::App for App {
             let facing = self.doc.setup.facing_pages;
             self.canvas.unit = self.unit;
             let items = self.item_views();
+            let marks = if self.canvas.preview {
+                Vec::new()
+            } else {
+                self.caret_marks()
+            };
             let overlay = Overlay {
+                marks,
                 selected: self.selected,
                 flagged: &self.flagged,
                 editing: self.editing.as_ref().map(|e| e.block),
@@ -2497,17 +2622,29 @@ impl eframe::App for App {
                 || out.drawn.is_some()
                 || out.overset_clicked.is_some();
             if handled {
+            } else if let Some((p, x, y, started)) = out.text_drag {
+                self.caret_drag(p, x, y, started);
             } else if let Some((p, x, y)) = out.double_clicked {
                 if let Some(b) = self.layout.block_at(p, x, y) {
-                    self.start_edit(b);
+                    if self.editing.as_ref().map(|e| e.block) != Some(b) {
+                        self.start_edit(b);
+                    }
+                    self.caret_click(p, x, y, true, false);
                 }
             } else if let Some((p, x, y)) = out.clicked {
                 let b = self.layout.block_at(p, x, y);
+                let editing = self.editing.as_ref().map(|e| e.block);
+                let shift = ui.input(|i| i.modifiers.shift);
                 if self.canvas.tool == Tool::Text {
                     if let Some(b) = b {
-                        self.start_edit(b);
+                        if editing != Some(b) {
+                            self.start_edit(b);
+                        }
+                        self.caret_click(p, x, y, false, shift);
                     }
-                } else if self.editing.as_ref().map(|e| e.block) != b || b.is_none() {
+                } else if b.is_some() && editing == b {
+                    self.caret_click(p, x, y, false, shift);
+                } else {
                     self.select(b);
                 }
             } else if out.clicked_empty {

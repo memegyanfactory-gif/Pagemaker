@@ -80,6 +80,9 @@ struct DrawDrag {
 /// What the app wants highlighted on the canvas.
 #[derive(Default)]
 pub struct Overlay<'a> {
+    /// Caret (true) and selection rectangles of the text being edited:
+    /// (page, rect in page points).
+    pub marks: Vec<(usize, pm_layout::Rect, bool)>,
     pub selected: Option<BlockId>,
     /// Blocks to review after an import (low confidence).
     pub flagged: &'a [BlockId],
@@ -105,6 +108,8 @@ pub struct CanvasOut {
     pub drawn: Option<(Tool, usize, pm_layout::Rect)>,
     /// The red overset marker of a text frame was clicked (UI-08).
     pub overset_clicked: Option<pm_model::items::ItemId>,
+    /// A drag over text: (page, x, y, started this frame).
+    pub text_drag: Option<(usize, f64, f64, bool)>,
 }
 
 struct PageTexture {
@@ -141,7 +146,7 @@ pub struct Canvas {
     glyphs: GlyphCache,
     pub images: ImageCache,
     /// Screen position of the canvas origin in the last frame.
-    last_origin: Pos2,
+    pub last_origin: Pos2,
     last_zoom_change: Instant,
     /// Page origins in document points (top-left of each page's trim).
     placements: Vec<Pos2>,
@@ -512,6 +517,26 @@ impl Canvas {
                 }
             }
         }
+        // Caret and text selection (UI-06).
+        for (pi, r, caret) in &overlay.marks {
+            let (Some(pos), Some(_)) = (self.placements.get(*pi).copied(), layout.pages.get(*pi))
+            else {
+                continue;
+            };
+            let tl = self.to_screen(origin, pos);
+            let sr = Rect::from_min_size(
+                tl + vec2(r.x as f32, r.y as f32) * self.zoom,
+                vec2(r.w as f32, r.h as f32) * self.zoom,
+            );
+            if *caret {
+                painter.line_segment(
+                    [sr.center_top(), sr.center_bottom()],
+                    Stroke::new(1.6, pal.accent),
+                );
+            } else {
+                painter.rect_filled(sr, CornerRadius::ZERO, pal.accent.gamma_multiply(0.28));
+            }
+        }
         // Drop textures for pages that no longer exist.
         let n = layout.pages.len();
         self.textures.retain(|k, _| *k < n);
@@ -539,7 +564,20 @@ impl Canvas {
             || self.draw_drag.is_some();
         if !panning && self.tool != Tool::Hand && !self.tool.draws() && !item_handled {
             if let Some(p) = resp.interact_pointer_pos() {
-                if resp.double_clicked() {
+                if resp.drag_started() || (resp.dragged() && !resp.clicked()) {
+                    // A drag starts where the button went down, not where the
+                    // pointer is once it has moved far enough to count as a drag.
+                    let at = if resp.drag_started() {
+                        ui.input(|i| i.pointer.press_origin()).unwrap_or(p)
+                    } else {
+                        p
+                    };
+                    out.text_drag = self
+                        .hit(layout, origin, at)
+                        .map(|(pg, x, y)| (pg, x, y, resp.drag_started()));
+                }
+                if out.text_drag.is_some() {
+                } else if resp.double_clicked() {
                     out.double_clicked = self.hit(layout, origin, p);
                 } else if resp.clicked() {
                     out.clicked = self.hit(layout, origin, p);

@@ -5,6 +5,7 @@
 
 mod app;
 mod canvas;
+mod caret;
 mod inspector;
 mod panels;
 mod pdf;

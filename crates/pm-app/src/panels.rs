@@ -5,7 +5,6 @@ use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, CornerRadius, Layout, RichText, Sense, Stroke,
     StrokeKind, Ui,
 };
-use pm_model::doc::Role;
 
 use crate::app::{App, Fmt};
 use crate::canvas::Tool;
@@ -598,20 +597,25 @@ impl App {
         }
     }
 
-    /// Floating editor over the block being edited (UI-06, live re-layout).
+    /// Text editing on the page (UI-06). The caret and selection are drawn on
+    /// the canvas; a hidden text field kept at the caret takes the keyboard
+    /// (typing, IME, clipboard, word moves); Up/Down/Home/End follow the lines
+    /// on the page; a small formatting bar floats above the block.
     pub(crate) fn text_editor(&mut self, ui: &mut Ui) {
         let pal = *self.palette();
         let Some(edit) = &self.editing else {
             return;
         };
-        let Some((page, area)) = self.layout.find_block(edit.block) else {
+        let block = edit.block;
+        let Some((page, area)) = self.layout.find_block(block) else {
             return;
         };
         let Some(r) = self.canvas.screen_rect(page, area) else {
             return;
         };
-        let block = edit.block;
-        let role = self.doc.block(block).map(|b| b.role);
+        self.refresh_caret_map();
+        let ctx = ui.ctx().clone();
+        let id = egui::Id::unique(("block-editor", block.0));
         let runs = self
             .doc
             .block(block)
@@ -624,30 +628,104 @@ impl App {
             .iter()
             .map(|c| c.name.clone())
             .collect();
-        let width = r.width().clamp(280.0, 640.0);
-        let pos = pos2(r.min.x, r.max.y + 8.0);
+
+        // Line-wise caret moves on the page.
+        if ctx.memory(|m| m.has_focus(id)) {
+            let keys = ctx.input_mut(|i| {
+                let plain = !i.modifiers.command && !i.modifiers.ctrl && !i.modifiers.alt;
+                let mut take = |k: egui::Key| {
+                    if !plain {
+                        return None;
+                    }
+                    if i.consume_key(egui::Modifiers::NONE, k) {
+                        Some(false)
+                    } else if i.consume_key(egui::Modifiers::SHIFT, k) {
+                        Some(true)
+                    } else {
+                        None
+                    }
+                };
+                [
+                    (0, take(egui::Key::ArrowUp)),
+                    (1, take(egui::Key::ArrowDown)),
+                    (2, take(egui::Key::Home)),
+                    (3, take(egui::Key::End)),
+                ]
+            });
+            for (k, shift) in keys {
+                let Some(shift) = shift else { continue };
+                let map = &self.caret;
+                if let Some(e) = &mut self.editing {
+                    let (anchor, head) = e.pending.unwrap_or((e.anchor, e.head));
+                    let to = match k {
+                        0 => map.vertical(head, -1),
+                        1 => map.vertical(head, 1),
+                        2 => map.line_edge(head, false),
+                        _ => map.line_edge(head, true),
+                    }
+                    .min(e.buffer.len());
+                    e.pending = Some((if shift { anchor } else { to }, to));
+                }
+            }
+        }
+
+        let Some(edit) = &self.editing else {
+            return;
+        };
         let mut buffer = edit.buffer.clone();
         let sel = edit.selection;
+        let pending = edit.pending;
+        let ime_shift = edit.ime_shift;
+        let (head_now, anchor_now) = (edit.head, edit.anchor);
         let mut new_sel = sel;
+        let mut new_head = (head_now, anchor_now);
+        let mut new_shift = ime_shift;
         let mut done = false;
         let mut action: Option<Fmt> = None;
-        egui::Area::new(egui::Id::unique("text-editor"))
-            .fixed_pos(pos)
+
+        // Push a selection made on the page into the text field — on a frame
+        // without a button press or release, which the field would answer by
+        // giving up focus and collapsing the selection.
+        let pointer_event = ctx.input(|i| i.pointer.any_pressed() || i.pointer.any_released());
+        let apply_now = pending.is_some() && !pointer_event;
+        if pointer_event && pending.is_some() {
+            ctx.request_repaint();
+        }
+        if let Some((a, h)) = pending.filter(|_| apply_now) {
+            let to_char = |b: usize| buffer[..b.min(buffer.len())].chars().count();
+            let mut st = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+            st.cursor.set_char_range(Some(egui::text::CCursorRange {
+                primary: egui::text::CCursor::new(to_char(h)),
+                secondary: egui::text::CCursor::new(to_char(a)),
+                h_pos: None,
+            }));
+            st.store(&ctx, id);
+            // A click on the page took the focus; take it back before the field
+            // runs, or it collapses the selection.
+            ctx.memory_mut(|m| m.request_focus(id));
+        }
+
+        // Formatting bar above the block.
+        let bar_pos = pos2(
+            r.min.x,
+            (r.min.y - 40.0).max(self.canvas.last_origin.y + 4.0),
+        );
+        egui::Area::new(id.with("bar"))
+            .fixed_pos(bar_pos)
             .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
+            .show(&ctx, |ui| {
                 egui::Frame::new()
                     .fill(pal.panel)
-                    .stroke(Stroke::new(1.0, pal.accent))
+                    .stroke(Stroke::new(1.0, pal.border))
                     .corner_radius(CornerRadius::same(8))
                     .shadow(egui::Shadow {
-                        offset: [0, 4],
-                        blur: 18,
+                        offset: [0, 3],
+                        blur: 12,
                         spread: 0,
-                        color: Color32::from_black_alpha(40),
+                        color: Color32::from_black_alpha(30),
                     })
-                    .inner_margin(egui::Margin::same(8))
+                    .inner_margin(egui::Margin::symmetric(6, 4))
                     .show(ui, |ui| {
-                        ui.set_width(width);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             let has_sel = sel.is_some_and(|(a, b)| a != b);
@@ -717,103 +795,111 @@ impl App {
                                         }
                                     });
                             }
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.small_button("Done").on_hover_text("Esc").clicked() {
-                                    done = true;
-                                }
-                            });
-                        });
-                        ui.add_space(2.0);
-                        let font = if role == Some(Role::Code) {
-                            egui::FontId::monospace(12.0)
-                        } else {
-                            egui::FontId::proportional(13.0)
-                        };
-                        // Show the formatting in the editor while the text matches the runs.
-                        let layout_runs = runs.clone();
-                        let text_color = pal.text;
-                        let mut layouter =
-                            move |ui: &egui::Ui, text: &dyn egui::TextBuffer, wrap: f32| {
-                                let text = text.as_str();
-                                let mut job = egui::text::LayoutJob::default();
-                                let plain: String =
-                                    layout_runs.iter().map(|r| r.text.as_str()).collect();
-                                let base = egui::TextFormat {
-                                    font_id: font.clone(),
-                                    color: text_color,
-                                    ..Default::default()
-                                };
-                                if plain == text {
-                                    for r in &layout_runs {
-                                        if r.text.is_empty() {
-                                            continue;
-                                        }
-                                        let mut f = base.clone();
-                                        if r.emphasis.bold {
-                                            f.font_id = theme::medium(font.size);
-                                        }
-                                        f.italics = r.emphasis.italic;
-                                        if r.emphasis.underline || r.link.is_some() {
-                                            f.underline = Stroke::new(1.0, text_color);
-                                        }
-                                        if r.emphasis.strike {
-                                            f.strikethrough = Stroke::new(1.0, text_color);
-                                        }
-                                        if r.emphasis.superscript {
-                                            f.valign = Align::TOP;
-                                            f.font_id.size *= 0.75;
-                                        }
-                                        job.append(&r.text, 0.0, f);
-                                    }
-                                } else {
-                                    job.append(text, 0.0, base);
-                                }
-                                job.wrap.max_width = wrap;
-                                ui.fonts_mut(|f| f.layout_job(job))
-                            };
-                        let out = egui::TextEdit::multiline(&mut buffer)
-                            .desired_width(width)
-                            .desired_rows(3)
-                            .frame(egui::Frame::NONE)
-                            .layouter(&mut layouter)
-                            .show(ui);
-                        if let Some(cr) = out.cursor_range {
-                            let to_byte = |ci: usize| {
-                                buffer
-                                    .char_indices()
-                                    .nth(ci)
-                                    .map(|(b, _)| b)
-                                    .unwrap_or(buffer.len())
-                            };
-                            let (a, b) =
-                                (to_byte(cr.primary.index.0), to_byte(cr.secondary.index.0));
-                            new_sel = Some((a.min(b), a.max(b)));
-                        }
-                        let resp = out.response;
-                        if !resp.has_focus() && !resp.lost_focus() {
-                            resp.request_focus();
-                        }
-                        if resp.has_focus() {
-                            let (b, i, u) = ui.input(|inp| {
-                                let c = inp.modifiers.command;
-                                (
-                                    c && inp.key_pressed(egui::Key::B),
-                                    c && inp.key_pressed(egui::Key::I),
-                                    c && inp.key_pressed(egui::Key::U),
-                                )
-                            });
-                            if b {
-                                action = Some(Fmt::Bold);
-                            } else if i {
-                                action = Some(Fmt::Italic);
-                            } else if u {
-                                action = Some(Fmt::Underline);
+                            ui.add_space(6.0);
+                            if ui.small_button("Done").on_hover_text("Esc").clicked() {
+                                done = true;
                             }
-                        }
+                        });
                     });
             });
+
+        // The hidden text field, kept at the caret so the IME window opens there.
+        let caret_screen = self
+            .caret
+            .at(head_now)
+            .and_then(|s| {
+                self.canvas.screen_rect(
+                    s.page,
+                    pm_layout::Rect {
+                        x: s.x,
+                        y: s.y - s.size,
+                        w: 0.0,
+                        h: s.size,
+                    },
+                )
+            })
+            .map_or(r.min, |c| c.min);
+        let field_pos = caret_screen - ime_shift;
+        egui::Area::new(id.with("field"))
+            .fixed_pos(field_pos)
+            .order(egui::Order::Background)
+            .interactable(false)
+            .show(&ctx, |ui| {
+                let v = ui.visuals_mut();
+                v.selection.bg_fill = Color32::TRANSPARENT;
+                v.selection.stroke = Stroke::NONE;
+                v.text_cursor.stroke = Stroke::NONE;
+                // One unwrapped row per paragraph line: Ctrl+Home/End and word
+                // moves act on the text; visual lines come from the page.
+                let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                    let mut job = egui::text::LayoutJob::simple(
+                        text.as_str().to_owned(),
+                        egui::FontId::proportional(13.0),
+                        Color32::TRANSPARENT,
+                        f32::INFINITY,
+                    );
+                    job.wrap.max_width = f32::INFINITY;
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+                let out = egui::TextEdit::multiline(&mut buffer)
+                    .id(id)
+                    .layouter(&mut layouter)
+                    .desired_width(40.0)
+                    .desired_rows(1)
+                    .frame(egui::Frame::NONE)
+                    .text_color(Color32::TRANSPARENT)
+                    .show(ui);
+                if let Some(cr) = out.cursor_range {
+                    let to_byte = |ci: usize| {
+                        buffer
+                            .char_indices()
+                            .nth(ci)
+                            .map(|(b, _)| b)
+                            .unwrap_or(buffer.len())
+                    };
+                    let (h, a) = (to_byte(cr.primary.index.0), to_byte(cr.secondary.index.0));
+                    new_sel = Some((a.min(h), a.max(h)));
+                    new_head = (h, a);
+                    let c = out.galley.pos_from_cursor(cr.primary);
+                    new_shift = (out.galley_pos + c.min.to_vec2()) - field_pos;
+                }
+                let resp = out.response;
+                if apply_now || pointer_event || (!resp.has_focus() && !resp.lost_focus()) {
+                    // A click on the page made this selection: the field gave up
+                    // focus while handling that click; take it back so the
+                    // selection is kept.
+                    resp.request_focus();
+                }
+                if resp.has_focus() {
+                    let (b, i, u) = ui.input(|inp| {
+                        let c = inp.modifiers.command;
+                        (
+                            c && inp.key_pressed(egui::Key::B),
+                            c && inp.key_pressed(egui::Key::I),
+                            c && inp.key_pressed(egui::Key::U),
+                        )
+                    });
+                    if b {
+                        action = Some(Fmt::Bold);
+                    } else if i {
+                        action = Some(Fmt::Italic);
+                    } else if u {
+                        action = Some(Fmt::Underline);
+                    }
+                }
+            });
+        let released = ctx.input(|i| i.pointer.any_released());
         if let Some(e) = &mut self.editing {
             e.selection = new_sel;
+            e.head = new_head.0;
+            e.anchor = new_head.1;
+            e.ime_shift = new_shift;
+            if apply_now && !(e.dragging && !released) {
+                e.pending = None;
+            }
+            if released {
+                e.dragging = false;
+            }
             if e.buffer != buffer {
                 e.buffer = buffer;
                 self.update_edit();

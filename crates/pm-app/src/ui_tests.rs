@@ -728,3 +728,95 @@ fn style_editor_changes_the_typeset_result() {
     assert_eq!(app.doc.scene_break, "~");
     assert_eq!(app.doc.styles.headings[0].drop_cap_lines, 0);
 }
+
+#[test]
+fn caret_on_the_page_click_type_arrows_and_selection() {
+    use crate::canvas::Tool;
+    let mut h = harness();
+    open_sample(&mut h);
+    let (id, _) = block_point(&h, Role::Paragraph);
+    let before = h.state().doc.block(id).unwrap().text();
+    // Click with the Text tool on the start of the second word of the paragraph.
+    h.state_mut().canvas.tool = Tool::Text;
+    let map = crate::caret::CaretMap::build(&h.state().layout, &h.state().book, id, &before);
+    let second = before.find(' ').unwrap() + 1;
+    let s = map
+        .stops
+        .iter()
+        .find(|s| s.offset == second)
+        .copied()
+        .unwrap();
+    let p = page_point(&h, s.page, s.x + 0.3, s.y - s.size * 0.4);
+    click_at(&mut h, p, false);
+    h.run_steps(3);
+    {
+        let e = h.state().editing.as_ref().expect("editing");
+        assert_eq!(e.block, id);
+        assert_eq!((e.head, e.anchor), (second, second), "caret where clicked");
+    }
+    let marks = h.state_mut().caret_marks();
+    assert_eq!(marks.len(), 1);
+    assert!(marks[0].2, "a caret, not a selection");
+    h.input_mut().events.push(Event::Text("XYZ ".into()));
+    h.run_steps(4);
+    let after = h.state().doc.block(id).unwrap().text();
+    assert_eq!(
+        &after[second..second + 4],
+        "XYZ ",
+        "typed at the caret: {after}"
+    );
+    shot(&mut h, "25-caret");
+    // Arrow down moves to the next line on the page.
+    let y0 = {
+        let app = h.state_mut();
+        app.refresh_caret_map();
+        let head = app.editing.as_ref().unwrap().head;
+        app.caret.at(head).unwrap().y
+    };
+    key(&mut h, Key::ArrowDown, Modifiers::NONE);
+    h.run_steps(2);
+    {
+        let app = h.state_mut();
+        app.refresh_caret_map();
+        let head = app.editing.as_ref().unwrap().head;
+        assert!(
+            app.caret.at(head).unwrap().y > y0 + 1.0,
+            "moved down a line"
+        );
+    }
+    // Double-click a word selects it.
+    let text = h.state().doc.block(id).unwrap().text();
+    let map = crate::caret::CaretMap::build(&h.state().layout, &h.state().book, id, &text);
+    let w = text.find("typesetter").unwrap();
+    let s = map
+        .stops
+        .iter()
+        .find(|s| s.offset == w + 2)
+        .copied()
+        .unwrap();
+    let pt = page_point(&h, s.page, s.x, s.y - s.size * 0.4);
+    click_at(&mut h, pt, true);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().editing.as_ref().unwrap().selection,
+        Some((w, w + "typesetter".len())),
+        "word selected"
+    );
+    let marks = h.state_mut().caret_marks();
+    assert!(
+        !marks.is_empty() && marks.iter().all(|m| !m.2),
+        "selection drawn"
+    );
+    shot(&mut h, "26-word-selected");
+    // Drag across text selects a range.
+    let a = map.stops.iter().find(|s| s.offset == 0).copied().unwrap();
+    let b = map.stops.iter().find(|s| s.offset == w).copied().unwrap();
+    let (pa, pb) = (
+        page_point(&h, a.page, a.x + 0.2, a.y - a.size * 0.4),
+        page_point(&h, b.page, b.x + 0.2, b.y - b.size * 0.4),
+    );
+    drag(&mut h, pa, pb);
+    h.run_steps(3);
+    let sel = h.state().editing.as_ref().unwrap().selection.unwrap();
+    assert!(sel.0 <= 1 && sel.1 >= w - 1, "drag selection {sel:?}");
+}
