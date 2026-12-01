@@ -25,6 +25,7 @@ mod common;
 mod docx;
 mod html;
 mod image;
+pub mod manuscript;
 mod markdown;
 mod odt;
 mod rtf;

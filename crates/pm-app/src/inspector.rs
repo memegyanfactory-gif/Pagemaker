@@ -748,6 +748,38 @@ impl App {
     fn design_tab(&mut self, ui: &mut Ui) {
         let pal = *self.palette();
         self.missing_fonts_section(ui);
+        if primary_button(ui, "Typeset as a book…", &pal)
+            .on_hover_text(
+                "Detect chapters, scene breaks and front matter, then apply a house style",
+            )
+            .clicked()
+        {
+            self.open_typeset(None);
+        }
+        if !self.manuscript_report.is_empty() {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(pal.field)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    section_title(ui, "Manuscript report", &pal);
+                    for l in &self.manuscript_report {
+                        ui.label(RichText::new(format!("• {l}")).small());
+                    }
+                    ui.horizontal(|ui| {
+                        if small_button(ui, "Undo typesetting", &pal).clicked() {
+                            self.undo();
+                            self.manuscript_report.clear();
+                        }
+                        if small_button(ui, "Dismiss", &pal).clicked() {
+                            self.manuscript_report.clear();
+                        }
+                    });
+                });
+        }
+        ui.add_space(12.0);
         self.review_section(ui);
 
         section_title(ui, "Template", &pal);

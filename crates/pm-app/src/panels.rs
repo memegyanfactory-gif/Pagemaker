@@ -831,6 +831,77 @@ impl App {
 
     pub(crate) fn dialogs(&mut self, ctx: &egui::Context) {
         let pal = *self.palette();
+        if let Some(mut d) = self.typeset.clone() {
+            let packs = pm_model::stylepack::builtin_packs();
+            let mut open = true;
+            let mut go = false;
+            egui::Window::new("Typeset this manuscript")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    hint(ui, "Pick a house style. Chapters, scene breaks, front and back matter and notes to the editor are detected automatically; everything is one undo step.", &pal);
+                    ui.add_space(8.0);
+                    egui::Grid::new("packs").num_columns(2).spacing(vec2(8.0, 8.0)).show(ui, |ui| {
+                        for (i, p) in packs.iter().enumerate() {
+                            let on = d.pack == i;
+                            let (r, resp) = ui.allocate_exact_size(vec2(222.0, 58.0), Sense::click());
+                            ui.painter().rect_filled(r, CornerRadius::same(8), if on { pal.accent_soft } else if resp.hovered() { pal.hover } else { pal.field });
+                            if on {
+                                ui.painter().rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, pal.accent), StrokeKind::Inside);
+                            }
+                            ui.painter().text(r.left_top() + vec2(10.0, 9.0), Align2::LEFT_TOP, &p.name, theme::medium(12.0), if on { pal.accent } else { pal.text });
+                            let sum = pm_model::stylepack::summary(p);
+                            ui.painter().text(r.left_top() + vec2(10.0, 30.0), Align2::LEFT_TOP, sum.chars().take(42).collect::<String>(), egui::FontId::proportional(10.0), pal.muted);
+                            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &p.name));
+                            let resp = resp.on_hover_text(&p.description);
+                            if resp.clicked() {
+                                d.pack = i;
+                            }
+                            if i % 2 == 1 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Trim");
+                        let label = d.trim.clone().unwrap_or_else(|| packs[d.pack].trim.clone().unwrap_or_else(|| "Current size".into()));
+                        egui::ComboBox::from_id_salt("typeset-trim").selected_text(label).show_ui(ui, |ui| {
+                            if ui.selectable_label(d.trim.is_none(), "Style's own").clicked() {
+                                d.trim = None;
+                            }
+                            for t in ["5 × 8 in", "5.25 × 8 in", "5.5 × 8.5 in", "6 × 9 in", "8 × 10 in", "A5", "A4", "Letter"] {
+                                if ui.selectable_label(d.trim.as_deref() == Some(t), t).clicked() {
+                                    d.trim = Some(t.to_string());
+                                }
+                            }
+                        });
+                    });
+                    ui.checkbox(&mut d.smart_quotes, "Curly quotes, proper dashes and ellipses");
+                    ui.add_enabled_ui(false, |ui| {
+                        ui.checkbox(&mut false.clone(), "AI: understand inline meaning and suggest glosses (coming next)");
+                        ui.checkbox(&mut false.clone(), "AI: research this genre's conventions online (coming next)");
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "Typeset", &pal).clicked() {
+                            go = true;
+                        }
+                        hint(ui, &packs[d.pack].description.chars().take(80).collect::<String>(), &pal);
+                    });
+                });
+            if go {
+                self.typeset = None;
+                self.run_typeset(&d);
+            } else if !open {
+                self.typeset = None;
+            } else {
+                self.typeset = Some(d);
+            }
+        }
         if self.confirm_close {
             egui::Window::new("Save changes?")
                 .collapsible(false)

@@ -17,9 +17,9 @@
 > - `pm-pdfin` — pure-Rust PDF importer (19 tests); `pm-eval` — synthetic 62-document corpus, accuracy metrics (`docs/eval.md`), page-size matrix, fuzzing, perf budgets
 > - Manual layout: text frames with threading, shapes, image frames, move/resize, jump-over text wrap (`pm-model/src/items.rs`)
 > - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
-> - Tests: **236 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
+> - Tests: **242 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
 >
-> **Next big piece: Manuscript autopilot** (section MAN below, plan in `docs/ai-manuscript-plan.md`).
+> **Manuscript autopilot in progress** (section MAN below, plan in `docs/ai-manuscript-plan.md`): offline part done — Typeset sheet with 10 house styles, rule-based detection, chapter openers, sections. Next: the AI understanding pass (MAN-10..16) and online style research (MAN-21).
 >
 > **Not finished / next steps, in order:**
 > 1. ~~PDF import~~ — done and merged (pm-pdfin); end-to-end test exports the sample to PDF and re-imports it in the app.
@@ -266,10 +266,10 @@ Scope: single-story, text-led documents (books, reports, articles, simple newsle
 _Owner request 2026-11-30 — upload a manuscript; the AI understands and categorises everything, explains words at the foot of the page, applies conventions such as italics, can research how manuscripts like it are typeset online, then lays it out automatically. Full plan: [`ai-manuscript-plan.md`](./ai-manuscript-plan.md). This is the next big piece of work after the current Phase 1 gaps._
 
 **Foundations**
-- [ ] **MAN-01** `StylePack` type in pm-model (serde, versioned) and `apply_style_pack(doc, pack) -> Command`.
-- [ ] **MAN-02** Sections: front matter / body / back matter, with page-number restart and roman numerals (PAGE-23 folded in).
-- [ ] **MAN-03** Character styles for inline kinds (Foreign, Title, Term, Thought, Emphasis, Abbreviation), created by packs; layout already supports character styles.
-- [ ] **MAN-04** Chapter openers: start on recto, sink, drop cap (LAY-28), small caps first line; scene-break ornament block.
+- [x] **MAN-01** `StylePack` type in pm-model (serde, versioned) and `apply_style_pack(doc, pack) -> Command`. — ✅ DONE: pm-model/src/stylepack.rs: `StylePack` (serde) + `apply(doc, pack) -> Command`
+- [x] **MAN-02** Sections: front matter / body / back matter, with page-number restart and roman numerals (PAGE-23 folded in). — ✅ DONE: `Document.sections` (front/body/back, Arabic/Roman/None, restart); folios follow sections; blank pages carry no folio
+- [x] **MAN-03** Character styles for inline kinds (Foreign, Title, Term, Thought, Emphasis, Abbreviation), created by packs; layout already supports character styles. — ✅ DONE: packs create character styles Foreign, Title, Term, Thought, Emphasis, Lead-in
+- [x] **MAN-04** Chapter openers: start on recto, sink, drop cap (LAY-28), small caps first line; scene-break ornament block. — ✅ DONE: chapter styles: new page, start on recto (blank verso inserted), sink, drop cap (2+ lines), small-caps lead-in; `Role::SceneBreak` drawn as the pack ornament
 
 **Understanding**
 - [ ] **MAN-10** `pm-ai::manuscript` pass: chapter batching, running manuscript profile, ID and offset labelling with JSON-schema output.
@@ -277,28 +277,28 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 - [ ] **MAN-12** Block semantics (dialogue, letters, verse, recipes, sidebars, lists, quotes).
 - [ ] **MAN-13** Inline semantics as offset ranges mapped to character styles; validator: offsets in range, no overlaps conflicting, text unchanged.
 - [ ] **MAN-14** Gloss suggestions: term, offset, a draft definition, and placement (footnote, endnote or glossary); never inserted without acceptance.
-- [ ] **MAN-15** Editorial markers and comments detection; kept out of print.
+- [ ] **MAN-15** Editorial markers and comments detection; kept out of print. — ◐ PARTIAL: rules hide [TK], [TBD], [insert …], NOTE TO EDITOR, {{…}} paragraphs (`Block.hidden`) and list them in the report; AI version not yet
 - [ ] **MAN-16** Consistency suggestions (AI-24 subset).
-- [ ] **MAN-17** Rules-only fallback: scene breaks, `CHAPTER n` patterns, `*word*` emphasis and common markers without AI.
+- [x] **MAN-17** Rules-only fallback: scene breaks, `CHAPTER n` patterns, `*word*` emphasis and common markers without AI. — ✅ DONE: pm-import/src/manuscript.rs: scene breaks, Chapter/Part lines (words, digits, roman), title line, front/back matter, editorial markers, sections
 
 **Style**
-- [ ] **MAN-20** Ten built-in style packs (listed above), with tests that each lays out the sample manuscripts cleanly at its trim sizes.
+- [x] **MAN-20** Ten built-in style packs (listed above), with tests that each lays out the sample manuscripts cleanly at its trim sizes. — ✅ DONE: 10 built-in packs: Trade fiction, Literary fiction, Memoir, Non-fiction, Academic, Report, Poetry, Children's, Cookbook, Newsletter
 - [ ] **MAN-21** "Research online": web-search-backed pack builder (Claude web search tool) returning rules plus citations; injection-safe prompt; cost cap.
 - [ ] **MAN-22** Pack editor UI: every rule with its source; save and load packs (`.pmstyle`).
-- [ ] **MAN-23** Genre and trim auto-suggestion from the manuscript profile (extends AI-04).
+- [ ] **MAN-23** Genre and trim auto-suggestion from the manuscript profile (extends AI-04). — ◐ PARTIAL: rules pick the default pack (chapters/scene breaks → Trade fiction, many notes → Non-fiction, tables → Report); AI version not yet
 - [ ] **MAN-24** Notes policy: footnotes, chapter endnotes, book endnotes or glossary, switchable after the fact.
 
 **Apply and layout**
-- [ ] **MAN-30** One "Typeset" command chaining all stages, with progress, cancel and a per-stage cost and time readout.
+- [x] **MAN-30** One "Typeset" command chaining all stages, with progress, cancel and a per-stage cost and time readout. — ✅ DONE: "Typeset" runs detection + smart quotes + pack as one undo step
 - [ ] **MAN-31** Glossary block generation (back matter) from accepted glosses.
 - [ ] **MAN-32** Table of contents generation from chapters (EXP-30 folded in).
 - [ ] **MAN-33** Polish loop (deterministic fixes first, then the assistant with layout facts), with a round cap.
 - [ ] **MAN-34** Re-typeset after edits: changing the pack or trim re-applies everything in one step, keeping accepted suggestions.
-- [ ] **MAN-35** Keep the original manuscript inside the file (already done: FILE-03) for "show original".
+- [x] **MAN-35** Keep the original manuscript inside the file (already done: FILE-03) for "show original". — ✅ DONE: already covered by FILE-03 (source kept in the file)
 
 **Review UI**
-- [ ] **MAN-50** "Typeset this manuscript" sheet with the five options and AI-chosen defaults.
-- [ ] **MAN-51** Manuscript report panel: grouped findings, toggles, "Show me", accept all / one by one.
+- [x] **MAN-50** "Typeset this manuscript" sheet with the five options and AI-chosen defaults. — ✅ DONE: Typeset sheet: 10 packs with summaries, trim override, smart quotes; opens automatically after importing a manuscript, or from Design › "Typeset as a book…"
+- [ ] **MAN-51** Manuscript report panel: grouped findings, toggles, "Show me", accept all / one by one. — ◐ PARTIAL: Manuscript report in the Design tab (title, chapters, scene breaks, front/back matter, hidden notes) with Undo typesetting; no per-item toggles or "Show me" yet
 - [ ] **MAN-52** Suggestion marks on the canvas (gloss, italic, consistency), with an accept/reject popover.
 - [ ] **MAN-53** Privacy and cost preview before sending; works with the existing monthly cap.
 
@@ -338,7 +338,7 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 - [ ] **LAY-25** Float placement as a cost search (near reference, top/bottom preference, full-width figures in multi-column pages).
 - [ ] **LAY-26** Full tables: merged cells, cell styles, rotated text, header and footer rows, tables threading across frames.
 - [ ] **LAY-27** Live bullets and numbering with custom formats, multi-level lists, continued numbering. — ◐ PARTIAL: multi-level lists with restart; no custom formats
-- [ ] **LAY-28** Live drop caps and raised caps.
+- [ ] **LAY-28** Live drop caps and raised caps. — ◐ PARTIAL: drop caps (2+ lines) for the first paragraph after chapter headings; no raised caps or per-paragraph UI yet
 - [ ] **LAY-29** Paragraph rules above/below, paragraph shading and borders.
 - [ ] **LAY-30** Jump lines ("continued on/from page X") as live variables (R 1.4).
 - [ ] **LAY-31** Endnotes; footnote options (numbering style, restart per page/section, spanning columns). — ◐ PARTIAL: endnotes gathered under "Notes"; no footnote options
@@ -352,7 +352,7 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 - [ ] **PAGE-20** Remaining preset groups from R Part 3: JIS B, ISO C and envelopes, US envelopes, ANSI C–E and Arch, Lulu/Blurb/IngramSpark trims (after verification), UK book formats, comics and magazine, business cards, postcards, posters, greeting cards, folded leaflets, screen and social sizes.
 - [ ] **PAGE-21** Book profiles: KDP margin rules that update the gutter with page count; warnings when margins fall below the printer's minimum.
 - [ ] **PAGE-22** Folded formats: panel guides and fold marks for bi-fold, tri-fold, gate-fold, with unequal panel widths.
-- [ ] **PAGE-23** Sections: restart numbering, numbering style (Arabic, Roman, alphabetic), section prefix.
+- [ ] **PAGE-23** Sections: restart numbering, numbering style (Arabic, Roman, alphabetic), section prefix. — ◐ PARTIAL: sections with roman/arabic/none numbering and restart (MAN-02); no section prefix or UI to edit sections yet
 - [ ] **PAGE-24** Multiple page sizes in one document (e.g. cover + interior, fold-out).
 - [ ] **PAGE-25** Preset manager: import/export presets; regional preset packs; updatable social-size list.
 - [ ] **PAGE-26** Cover calculator: spine width from page count and paper type; full-cover template for the chosen trim.

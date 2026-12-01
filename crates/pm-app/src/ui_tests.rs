@@ -503,3 +503,66 @@ fn manual_frames_shapes_threading() {
     key(&mut h, Key::Z, Modifiers::COMMAND);
     assert!(h.state().doc.item(rect_id).is_some());
 }
+
+#[test]
+fn manuscript_typeset_flow() {
+    let mut h = harness();
+    open_sample(&mut h);
+    let mut text =
+        String::from("The Lantern Keeper\n\nDedication\n\nFor everyone who keeps a light on.\n\n");
+    for c in ["One", "Two", "Three"] {
+        text.push_str(&format!("Chapter {c}\n\n"));
+        for _ in 0..6 {
+            text.push_str("\"It was a bright cold day,\" she said -- and the clocks were striking thirteen... The harbour lay quiet under the lamp while the keeper climbed the long stair, counting the steps as her mother had taught her.\n\n");
+        }
+        text.push_str(
+            "* * *\n\nMorning came slowly over the water. [TK: check the tide tables]\n\n",
+        );
+    }
+    text.push_str("Acknowledgements\n\nThanks to the first readers.\n");
+    h.state_mut()
+        .import_bytes(text.into_bytes(), std::path::PathBuf::from("lantern.txt"));
+    wait_for_job(&mut h);
+    h.run_steps(4);
+    let d = h
+        .state()
+        .typeset
+        .clone()
+        .expect("Typeset sheet opens for a manuscript");
+    let packs = pm_model::stylepack::builtin_packs();
+    assert_eq!(packs[d.pack].name, "Trade fiction");
+    shot(&mut h, "21-typeset-sheet");
+    h.get_by_label("Typeset").click();
+    h.run_steps(6);
+    let app = h.state();
+    assert!(app.typeset.is_none());
+    let b = &app.doc.stories[0].blocks;
+    assert_eq!(
+        b.iter()
+            .filter(|x| x.role == pm_model::doc::Role::SceneBreak)
+            .count(),
+        3
+    );
+    assert!(
+        b.iter()
+            .filter(|x| x.role == pm_model::doc::Role::Heading(1))
+            .count()
+            >= 3
+    );
+    assert!(b.iter().any(|x| x.hidden), "editorial note hidden");
+    assert!(app.doc.styles.headings[0].drop_cap_lines >= 2);
+    assert!(!app.manuscript_report.is_empty());
+    let all: String = b.iter().map(|x| x.text()).collect();
+    assert!(all.contains('\u{201c}'), "curly quotes");
+    assert!(
+        all.contains('\u{2014}') || all.contains('\u{2013}'),
+        "dashes"
+    );
+    shot(&mut h, "22-typeset-done");
+    // One undo step restores everything.
+    key(&mut h, Key::Z, Modifiers::COMMAND);
+    assert!(h.state().doc.stories[0]
+        .blocks
+        .iter()
+        .all(|x| x.role != pm_model::doc::Role::SceneBreak));
+}

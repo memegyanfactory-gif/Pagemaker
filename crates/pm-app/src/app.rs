@@ -76,6 +76,15 @@ pub struct Job {
     pub started: Instant,
 }
 
+/// "Typeset this manuscript" sheet state.
+#[derive(Clone)]
+pub struct TypesetDialog {
+    pub pack: usize,
+    /// Trim override; `None` = the pack's own.
+    pub trim: Option<String>,
+    pub smart_quotes: bool,
+}
+
 /// PDF export dialog state (EXP-05 presets).
 #[derive(Clone)]
 pub struct ExportDialog {
@@ -139,6 +148,10 @@ pub struct App {
     allow_close: bool,
     pub(crate) export_dialog: Option<ExportDialog>,
     pub(crate) margins_linked: bool,
+    /// "Typeset this manuscript" sheet (MAN-50).
+    pub(crate) typeset: Option<TypesetDialog>,
+    /// Manuscript report lines (MAN-51).
+    pub(crate) manuscript_report: Vec<String>,
     /// Installed font families, scanned on a worker thread at start-up.
     pub(crate) system_fonts: Arc<Mutex<Option<Vec<String>>>>,
     pub(crate) missing_fonts: Vec<String>,
@@ -244,6 +257,8 @@ impl App {
             allow_close: false,
             export_dialog: None,
             margins_linked: false,
+            typeset: None,
+            manuscript_report: Vec::new(),
             system_fonts: {
                 let slot = Arc::new(Mutex::new(None));
                 let s2 = slot.clone();
@@ -1039,6 +1054,11 @@ impl App {
                 ),
             );
         }
+        // A manuscript (chapters, scene breaks, front matter) gets the Typeset sheet.
+        let (_, found) = pm_import::manuscript::detect(&self.doc);
+        if found.chapters + found.parts >= 2 || found.scene_breaks >= 2 {
+            self.open_typeset(Some(&found));
+        }
         if self.ai.is_configured() && self.settings.ai_on_import && !self.ai.ask_before_sending {
             self.run_semantic_pass();
         } else if !self.ai.is_configured() {
@@ -1817,6 +1837,97 @@ impl App {
         }
         self.dirty = true;
         self.relayout();
+    }
+
+    /// Open the Typeset sheet with a suggested pack (MAN-23, rules version).
+    pub(crate) fn open_typeset(&mut self, found: Option<&pm_import::manuscript::Findings>) {
+        let found = match found {
+            Some(f) => f.clone(),
+            None => pm_import::manuscript::detect(&self.doc).1,
+        };
+        let packs = pm_model::stylepack::builtin_packs();
+        let name = if found.chapters + found.parts >= 2 || found.scene_breaks > 0 {
+            if self.doc.notes.len() > 5 {
+                "Non-fiction"
+            } else {
+                "Trade fiction"
+            }
+        } else if self.doc.stories.first().is_some_and(|s| {
+            s.blocks
+                .iter()
+                .any(|b| b.role == pm_model::doc::Role::Table)
+        }) {
+            "Report"
+        } else {
+            "Trade fiction"
+        };
+        let pack = packs.iter().position(|p| p.name == name).unwrap_or(0);
+        self.typeset = Some(TypesetDialog {
+            pack,
+            trim: None,
+            smart_quotes: true,
+        });
+    }
+
+    /// Typeset: rule-based manuscript detection + style pack, one undo step (MAN-30).
+    pub(crate) fn run_typeset(&mut self, d: &TypesetDialog) {
+        self.finish_edit();
+        let mut pack = pm_model::stylepack::builtin_packs()[d.pack.min(9)].clone();
+        if d.trim.is_some() {
+            pack.trim = d.trim.clone();
+        }
+        pack.smart_quotes = d.smart_quotes;
+        let (detect, found) = pm_import::manuscript::detect(&self.doc);
+        // Build the pack command against the document as detection leaves it.
+        let mut scratch = self.doc.clone();
+        let _ = detect.clone().apply(&mut scratch);
+        let mut cmds = vec![detect];
+        if pack.smart_quotes {
+            let lang = if scratch.meta.language.is_empty() {
+                "en".to_string()
+            } else {
+                scratch.meta.language.clone()
+            };
+            let mut quoted = Vec::new();
+            for b in scratch.stories.iter().flat_map(|s| s.blocks.iter()) {
+                if b.role == Role::Code {
+                    continue;
+                }
+                let mut runs = b.runs.clone();
+                let mut changed = false;
+                for r in &mut runs {
+                    if r.emphasis.code {
+                        continue;
+                    }
+                    let t = pm_text::smart_punctuation(&r.text, &lang);
+                    if t != r.text {
+                        r.text = t;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    quoted.push(Command::SetRuns { block: b.id, runs });
+                }
+            }
+            let q = Command::Batch(quoted);
+            let _ = q.clone().apply(&mut scratch);
+            cmds.push(q);
+        }
+        cmds.push(pm_model::stylepack::apply(&scratch, &pack));
+        self.apply("Typeset manuscript", Command::Batch(cmds));
+        let mut report = vec![format!(
+            "Style: {} — {}",
+            pack.name,
+            pm_model::stylepack::summary(&pack)
+        )];
+        report.extend(found.lines());
+        if found.lines().is_empty() {
+            report.push("No chapter headings or scene breaks were recognised; the style was applied to the existing structure.".into());
+        }
+        self.manuscript_report = report;
+        self.right_tab = 0;
+        self.canvas.fit_requested = true;
+        self.notify(format!("Typeset as {}", pack.name));
     }
 
     pub(crate) fn open_export_dialog(&mut self) {

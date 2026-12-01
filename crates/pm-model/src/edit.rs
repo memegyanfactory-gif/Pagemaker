@@ -46,6 +46,10 @@ pub enum Command {
     SetSetup(Box<PageSetup>),
     SetStyles(Box<StyleSheet>),
     SetMeta(Box<Meta>),
+    /// Scene-break ornament text.
+    SetOrnament(String),
+    /// Front/body/back sections (MAN-02).
+    SetSections(Vec<crate::doc::Section>),
     /// Add a page item (a zero id gets a fresh one).
     AddItem(Box<PageItem>),
     RemoveItem(ItemId),
@@ -159,6 +163,12 @@ impl Command {
             }
             Command::SetMeta(meta) => {
                 Command::SetMeta(Box::new(std::mem::replace(&mut doc.meta, *meta)))
+            }
+            Command::SetOrnament(s) => {
+                Command::SetOrnament(std::mem::replace(&mut doc.scene_break, s))
+            }
+            Command::SetSections(s) => {
+                Command::SetSections(std::mem::replace(&mut doc.sections, s))
             }
             Command::AddItem(mut item) => {
                 if item.id.0 == 0 {
