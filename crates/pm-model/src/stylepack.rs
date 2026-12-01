@@ -343,7 +343,11 @@ pub fn apply(doc: &Document, pack: &StylePack) -> Command {
     if let Some(story) = doc.stories.first() {
         let chapter = Role::Heading(level as u8);
         for w in story.blocks.windows(2) {
-            if w[0].role == chapter && w[1].role == Role::Paragraph && pack.lead_in_words > 0 {
+            if w[0].role == chapter
+                && w[1].role == Role::Paragraph
+                && w[1].style.is_none()
+                && pack.lead_in_words > 0
+            {
                 let text = w[1].text();
                 let skip = usize::from(pack.drop_cap_lines >= 2);
                 let mut end = 0;
@@ -498,5 +502,253 @@ mod tests {
         assert_eq!(d.styles, orig.styles);
         assert_eq!(d.stories, orig.stories);
         assert!(d.sections.is_empty());
+    }
+}
+
+fn heading_key(t: &str) -> String {
+    t.trim().trim_end_matches([':', '.']).to_lowercase()
+}
+
+/// Add a generated table of contents (MAN-32): reuse the manuscript's own
+/// "Contents" heading (hiding the hand-typed list under it) or insert one
+/// before the first chapter. One undo step; page numbers stay live.
+pub fn contents_command(doc: &Document, depth: u8) -> Command {
+    use crate::doc::{Block, BlockId, Toc};
+    let mut cmds = Vec::new();
+    let Some(story) = doc.stories.first() else {
+        return Command::Batch(cmds);
+    };
+    if let Some(t) = &doc.toc {
+        if doc.block(t.heading).is_some() {
+            return Command::SetToc(Some(Toc {
+                heading: t.heading,
+                depth,
+            }));
+        }
+    }
+    let existing = story.blocks.iter().position(|b| {
+        b.role.is_heading()
+            && matches!(
+                heading_key(&b.text()).as_str(),
+                "contents" | "table of contents"
+            )
+    });
+    let heading = match existing {
+        Some(i) => {
+            // Hide the typed list (until the next heading).
+            for b in story.blocks[i + 1..]
+                .iter()
+                .take_while(|b| !b.role.is_heading())
+            {
+                if !b.hidden {
+                    let mut x = b.clone();
+                    x.hidden = true;
+                    cmds.push(Command::ReplaceBlock { block: Box::new(x) });
+                }
+            }
+            story.blocks[i].id
+        }
+        None => {
+            let level = story
+                .blocks
+                .iter()
+                .skip(1)
+                .filter_map(|b| match b.role {
+                    Role::Heading(l) => Some(l),
+                    _ => None,
+                })
+                .min()
+                .unwrap_or(1);
+            // Before the body (first Body section), else before the first heading after the title.
+            let body = doc
+                .sections
+                .iter()
+                .find(|s| s.kind == SectionKind::Body)
+                .and_then(|s| story.blocks.iter().position(|b| b.id == s.start));
+            let index = body
+                .or_else(|| {
+                    story
+                        .blocks
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, b)| b.role.is_heading())
+                        .map(|(i, _)| i)
+                })
+                .unwrap_or(story.blocks.len().min(1));
+            let mut scratch = doc.clone();
+            let id = BlockId(scratch.fresh());
+            cmds.push(Command::Insert {
+                story: story.id,
+                index,
+                block: Box::new(Block::new(
+                    id,
+                    Role::Heading(level),
+                    vec![crate::doc::Run::plain("Contents")],
+                )),
+            });
+            id
+        }
+    };
+    cmds.push(Command::SetToc(Some(Toc {
+        heading,
+        depth: depth.max(1),
+    })));
+    Command::Batch(cmds)
+}
+
+/// Add (or replace) a "Glossary" at the end of the book from accepted
+/// glosses (MAN-31): one entry per term, sorted, term in bold.
+pub fn glossary_command(doc: &Document, entries: &[(String, String)]) -> Command {
+    use crate::doc::{Block, BlockId, Run};
+    let mut cmds = Vec::new();
+    let Some(story) = doc.stories.first() else {
+        return Command::Batch(cmds);
+    };
+    let mut list: Vec<&(String, String)> = entries.iter().collect();
+    list.sort_by_key(|(t, _)| t.to_lowercase());
+    list.dedup_by_key(|(t, _)| t.to_lowercase());
+    if list.is_empty() {
+        return Command::Batch(cmds);
+    }
+    let level = story
+        .blocks
+        .iter()
+        .skip(1)
+        .filter_map(|b| match b.role {
+            Role::Heading(l) => Some(l),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(1);
+    // Replace an earlier generated glossary (heading + its entries).
+    let mut index = story.blocks.len();
+    if let Some(i) = story
+        .blocks
+        .iter()
+        .position(|b| b.role.is_heading() && heading_key(&b.text()) == "glossary")
+    {
+        index = i;
+        cmds.push(Command::Delete {
+            block: story.blocks[i].id,
+        });
+        for b in story.blocks[i + 1..]
+            .iter()
+            .take_while(|b| !b.role.is_heading())
+        {
+            cmds.push(Command::Delete { block: b.id });
+        }
+    }
+    let mut blocks = vec![Block::new(
+        BlockId(0),
+        Role::Heading(level),
+        vec![Run::plain("Glossary")],
+    )];
+    for (term, def) in list {
+        let mut t = Run::plain(term.clone());
+        t.emphasis.bold = true;
+        let mut b = Block::new(
+            BlockId(0),
+            Role::Paragraph,
+            vec![t, Run::plain(format!("\u{2002}{def}"))],
+        );
+        b.style = Some("Glossary".into());
+        blocks.push(b);
+    }
+    for (k, b) in blocks.into_iter().enumerate() {
+        cmds.push(Command::Insert {
+            story: story.id,
+            index: index + k,
+            block: Box::new(b),
+        });
+    }
+    // The glossary style: hanging indent, no first-line indent.
+    if doc.styles.named("Glossary").is_none() {
+        let mut styles = doc.styles.clone();
+        let mut st = styles.body.clone();
+        st.first_line_indent = Pt(-st.font_size.0 * 1.5);
+        st.left_indent = Pt(st.font_size.0 * 1.5);
+        st.align = Align::Left;
+        st.space_after = Pt(st.leading.0 * 0.25);
+        styles.custom.push(crate::doc::NamedStyle {
+            name: "Glossary".into(),
+            based_on: None,
+            next: None,
+            style: st,
+        });
+        cmds.push(Command::SetStyles(Box::new(styles)));
+    }
+    Command::Batch(cmds)
+}
+
+#[cfg(test)]
+mod backmatter_tests {
+    use super::*;
+    use crate::doc::{Run, StyleSheet};
+
+    fn doc() -> Document {
+        let mut d = Document::new(
+            PageSetup::for_preset(&find_preset("A5").unwrap()),
+            StyleSheet::book(Pt(10.0)),
+        );
+        let s = d.add_story();
+        d.push_block(s, Role::Heading(1), vec![Run::plain("The Book")]);
+        d.push_block(s, Role::Heading(2), vec![Run::plain("Contents")]);
+        d.push_block(
+            s,
+            Role::Paragraph,
+            vec![Run::plain("Chapter One ....... 1")],
+        );
+        d.push_block(s, Role::Heading(2), vec![Run::plain("Chapter One")]);
+        d.push_block(s, Role::Paragraph, vec![Run::plain("Text.")]);
+        d
+    }
+
+    #[test]
+    fn contents_reuses_the_typed_heading_and_hides_its_list() {
+        let mut d = doc();
+        let inv = contents_command(&d, 1).apply(&mut d).unwrap();
+        let b = &d.stories[0].blocks;
+        assert_eq!(d.toc.as_ref().unwrap().heading, b[1].id);
+        assert!(b[2].hidden);
+        inv.apply(&mut d).unwrap();
+        assert!(d.toc.is_none());
+        assert!(!d.stories[0].blocks[2].hidden);
+    }
+
+    #[test]
+    fn contents_is_inserted_before_the_first_chapter() {
+        let mut d = doc();
+        let s = d.stories[0].id;
+        d.stories[0].blocks.remove(1);
+        d.stories[0].blocks.remove(1);
+        let _ = s;
+        contents_command(&d, 1).apply(&mut d).unwrap();
+        let b = &d.stories[0].blocks;
+        assert_eq!(b[1].text(), "Contents");
+        assert_eq!(d.toc.as_ref().unwrap().heading, b[1].id);
+        // The id counter moved past the explicit id.
+        let id = b[1].id.0;
+        assert!(d.fresh() > id);
+    }
+
+    #[test]
+    fn glossary_is_sorted_and_replaced_not_duplicated() {
+        let mut d = doc();
+        let e = vec![
+            ("kist".to_string(), "A chest.".to_string()),
+            ("bothy".to_string(), "A hut.".to_string()),
+        ];
+        glossary_command(&d, &e).apply(&mut d).unwrap();
+        let n = d.stories[0].blocks.len();
+        let texts: Vec<String> = d.stories[0].blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(texts[n - 3], "Glossary");
+        assert!(texts[n - 2].starts_with("bothy"));
+        assert!(texts[n - 1].starts_with("kist"));
+        assert!(d.styles.named("Glossary").is_some());
+        glossary_command(&d, &e[..1]).apply(&mut d).unwrap();
+        let texts: Vec<String> = d.stories[0].blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(texts.iter().filter(|t| *t == "Glossary").count(), 1);
+        assert!(texts.last().unwrap().starts_with("kist"));
     }
 }

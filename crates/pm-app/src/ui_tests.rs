@@ -556,6 +556,15 @@ fn manuscript_typeset_flow() {
         app.layout.pages[0].folio.is_empty(),
         "title page carries no folio"
     );
+    assert!(app.doc.toc.is_some(), "contents generated for 3 chapters");
+    let printed: String = app
+        .layout
+        .pages
+        .iter()
+        .flat_map(|p| p.runs.iter())
+        .map(|g| g.shaped.text.as_str())
+        .collect();
+    assert!(printed.contains("Contents"));
     assert_eq!(app.doc.sections[0].kind, pm_model::doc::SectionKind::Front);
     assert!(
         b.iter().any(|x| x.style.as_deref() == Some("Dedication")),

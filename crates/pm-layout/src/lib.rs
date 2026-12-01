@@ -181,6 +181,8 @@ pub struct PageLayout {
     pub blocks: Vec<BlockArea>,
     /// Master-page items: folio first, then the running head (STY-04).
     pub folio: Vec<GlyphRun>,
+    /// Page number as counted (also on pages where it is not printed).
+    pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -932,10 +934,11 @@ fn plan_blocks(ctx: &Ctx, cache: &mut LayoutCache, blocks: &[Block]) -> Vec<Plan
                     style.first_line_indent.0
                 };
                 // Drop cap on the first paragraph after a heading that asks for one.
-                let cap_lines = match prev.filter(|_| block.role == Role::Paragraph) {
-                    Some(r @ Role::Heading(_)) => styles.for_role(r).drop_cap_lines,
-                    _ => 0,
-                };
+                let cap_lines =
+                    match prev.filter(|_| block.role == Role::Paragraph && block.style.is_none()) {
+                        Some(r @ Role::Heading(_)) => styles.for_role(r).drop_cap_lines,
+                        _ => 0,
+                    };
                 let indent = if cap_lines >= 2 { 0.0 } else { indent };
                 plan.units = ctx.text_units_cap(
                     cache,
@@ -1340,6 +1343,7 @@ impl Placer<'_> {
             },
             bleed: [b.top.0, b.right.0, b.bottom.0, b.left.0],
             frames,
+            label: String::new(),
             runs: Vec::new(),
             rects: Vec::new(),
             images: Vec::new(),
@@ -1793,6 +1797,137 @@ impl Placer<'_> {
 
 /// Lay out the first story of `doc` with autoflow.
 pub fn layout(
+    doc: &Document,
+    book: &FontBook,
+    fonts: &Fonts,
+    cache: &mut LayoutCache,
+    opts: &FlowOptions,
+) -> LayoutResult {
+    let Some(toc) = doc.toc.clone().filter(|t| doc.block(t.heading).is_some()) else {
+        return layout_pass(doc, book, fonts, cache, opts);
+    };
+    // Two passes: placeholder numbers first, then the real page labels.
+    let entries = toc_entries(doc, &toc);
+    let first = with_toc(doc, &toc, &entries, &HashMap::new());
+    let r = layout_pass(&first, book, fonts, cache, opts);
+    let labels: HashMap<BlockId, String> = entries
+        .iter()
+        .filter_map(|(id, _, _)| {
+            let (p, _) = r.find_block(*id)?;
+            let l = &r.pages[p].label;
+            Some((
+                *id,
+                if l.is_empty() {
+                    (p + 1).to_string()
+                } else {
+                    l.clone()
+                },
+            ))
+        })
+        .collect();
+    let second = with_toc(doc, &toc, &entries, &labels);
+    layout_pass(&second, book, fonts, cache, opts)
+}
+
+/// Headings listed in the contents: (block, level, text).
+fn toc_entries(doc: &Document, toc: &pm_model::doc::Toc) -> Vec<(BlockId, u8, String)> {
+    let Some(story) = doc.stories.first() else {
+        return Vec::new();
+    };
+    let after = story
+        .blocks
+        .iter()
+        .position(|b| b.id == toc.heading)
+        .unwrap_or(0);
+    let top = story
+        .blocks
+        .iter()
+        .filter_map(|b| match b.role {
+            Role::Heading(l) if !b.hidden => Some(l),
+            _ => None,
+        })
+        .min()
+        .unwrap_or(1);
+    story
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| match b.role {
+            Role::Heading(l)
+                if !b.hidden
+                    && b.id != toc.heading
+                    && i > after
+                    && l >= top
+                    && l < top + toc.depth.max(1) =>
+            {
+                let t = b.text().trim().to_string();
+                (!t.is_empty()).then_some((b.id, l - top + 1, t))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A copy of `doc` with the contents entries placed after the TOC heading.
+fn with_toc(
+    doc: &Document,
+    toc: &pm_model::doc::Toc,
+    entries: &[(BlockId, u8, String)],
+    labels: &HashMap<BlockId, String>,
+) -> Document {
+    use pm_model::doc::{NamedStyle, TabAlign, TabLeader, TabStop};
+    let mut d = doc.clone();
+    let col = columns_for_page(&d.setup, 0)[0];
+    for lvl in 1..=3u8 {
+        let name = format!("TOC {lvl}");
+        if d.styles.named(&name).is_some() {
+            continue;
+        }
+        let mut st = d.styles.body.clone();
+        st.first_line_indent = Pt::ZERO;
+        st.align = DocAlign::Left;
+        st.hyphenate = false;
+        st.left_indent = Pt(st.font_size.0 * 1.5 * (lvl as f64 - 1.0));
+        st.right_indent = Pt::ZERO;
+        st.space_before = Pt(if lvl == 1 { st.leading.0 * 0.35 } else { 0.0 });
+        st.space_after = Pt::ZERO;
+        st.tabs = vec![TabStop {
+            position: Pt(col.w),
+            align: TabAlign::Right,
+            leader: TabLeader::Dots,
+            decimal: None,
+        }];
+        d.styles.custom.push(NamedStyle {
+            name,
+            based_on: None,
+            next: None,
+            style: st,
+        });
+    }
+    let Some(story) = d.stories.first_mut() else {
+        return d;
+    };
+    let Some(at) = story.blocks.iter().position(|b| b.id == toc.heading) else {
+        return d;
+    };
+    let new: Vec<Block> = entries
+        .iter()
+        .map(|(id, lvl, text)| {
+            let page = labels.get(id).cloned().unwrap_or_else(|| "000".into());
+            let mut b = Block::new(
+                BlockId(0),
+                Role::Paragraph,
+                vec![Run::plain(format!("{text}\t{page}"))],
+            );
+            b.style = Some(format!("TOC {}", (*lvl).min(3)));
+            b
+        })
+        .collect();
+    story.blocks.splice(at + 1..at + 1, new);
+    d
+}
+
+fn layout_pass(
     doc: &Document,
     book: &FontBook,
     fonts: &Fonts,
@@ -2280,6 +2415,14 @@ fn add_folios(
             }
         }
         number += 1;
+        let label_style = current
+            .map(|k| sections[k].1.numbering)
+            .unwrap_or(Numbering::Arabic);
+        p.label = match label_style {
+            Numbering::Arabic => number.to_string(),
+            Numbering::Roman => roman(number as u32),
+            Numbering::None => String::new(),
+        };
         // Pages before the first section, and display pages (title,
         // dedication, epigraph, part titles), are counted but not numbered.
         if current.is_none() && !sections.is_empty() {
@@ -3243,6 +3386,45 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    #[test]
+    fn generated_contents_shows_live_page_numbers() {
+        let mut st = StyleSheet::book(Pt(10.0));
+        st.headings[0].break_before = true;
+        let mut d = Document::new(setup("A5"), st);
+        let s = d.add_story();
+        d.push_block(s, Role::Heading(1), vec![Run::plain("The Book")]);
+        let toc = d.push_block(s, Role::Heading(1), vec![Run::plain("Contents")]);
+        let mut chapters = Vec::new();
+        for name in ["Alpha", "Bravo", "Charlie"] {
+            chapters.push(d.push_block(s, Role::Heading(1), vec![Run::plain(name)]));
+            for _ in 0..6 {
+                para(&mut d, s, LONG);
+            }
+        }
+        d.assign_ids();
+        d.toc = Some(pm_model::doc::Toc {
+            heading: toc,
+            depth: 1,
+        });
+        let (r, _, _) = run(&d);
+        let contents_page = r.find_block(toc).unwrap().0;
+        let runs = &r.pages[contents_page].runs;
+        for (name, id) in ["Alpha", "Bravo", "Charlie"].iter().zip(&chapters) {
+            let (p, _) = r.find_block(*id).unwrap();
+            let entry = runs
+                .iter()
+                .find(|g| g.shaped.text.starts_with(name))
+                .unwrap_or_else(|| panic!("{name} listed"));
+            let num = runs
+                .iter()
+                .filter(|g| (g.y - entry.y).abs() < 0.1)
+                .max_by(|a, b| a.x.total_cmp(&b.x))
+                .unwrap();
+            assert_eq!(num.shaped.text, r.pages[p].label, "{name} page number");
+        }
+        assert!(!runs.iter().any(|g| g.shaped.text.contains("000")));
     }
 
     #[test]

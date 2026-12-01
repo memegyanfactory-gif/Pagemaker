@@ -53,6 +53,8 @@ pub enum Command {
     SetOrnament(String),
     /// Front/body/back sections (MAN-02).
     SetSections(Vec<crate::doc::Section>),
+    /// Set or remove the generated table of contents.
+    SetToc(Option<crate::doc::Toc>),
     /// Add a page item (a zero id gets a fresh one).
     AddItem(Box<PageItem>),
     RemoveItem(ItemId),
@@ -130,6 +132,7 @@ impl Command {
                 } else if locate(doc, block.id).is_ok() {
                     return Err(EditError(format!("block {} already exists", block.id.0)));
                 }
+                doc.reserve(block.id.0);
                 let id = block.id;
                 let s = doc
                     .stories
@@ -171,10 +174,12 @@ impl Command {
                 if note.id.0 == 0 {
                     note.id = crate::doc::NoteId(doc.fresh());
                 }
+                doc.reserve(note.id.0);
                 for b in &mut note.blocks {
                     if b.id.0 == 0 {
                         b.id = BlockId(doc.fresh());
                     }
+                    doc.reserve(b.id.0);
                 }
                 let id = note.id;
                 doc.notes.push(*note);
@@ -194,6 +199,7 @@ impl Command {
             Command::SetSections(s) => {
                 Command::SetSections(std::mem::replace(&mut doc.sections, s))
             }
+            Command::SetToc(t) => Command::SetToc(std::mem::replace(&mut doc.toc, t)),
             Command::AddItem(mut item) => {
                 if item.id.0 == 0 {
                     item.id = ItemId(doc.fresh());

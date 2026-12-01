@@ -881,6 +881,7 @@ impl App {
                         });
                     });
                     ui.checkbox(&mut d.smart_quotes, "Curly quotes, proper dashes and ellipses");
+                    ui.checkbox(&mut d.contents, "Table of contents with live page numbers");
                     let ai_on = self.ai.is_configured();
                     ui.add_enabled_ui(ai_on, |ui| {
                         ui.checkbox(&mut d.understand, "AI: mark foreign words, titles, thoughts and terms; suggest glosses")

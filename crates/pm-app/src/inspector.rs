@@ -756,6 +756,16 @@ impl App {
         {
             self.open_typeset(None);
         }
+        if self.doc.toc.is_none()
+            && self
+                .doc
+                .stories
+                .first()
+                .is_some_and(|s| s.blocks.iter().filter(|b| b.role.is_heading()).count() >= 3)
+            && small_button(ui, "Add table of contents", &pal).clicked()
+        {
+            self.add_contents();
+        }
         if !self.manuscript_report.is_empty() {
             ui.add_space(6.0);
             egui::Frame::new()
@@ -791,8 +801,11 @@ impl App {
                             self.glosses.remove(i);
                         }
                         ui.horizontal(|ui| {
-                            if small_button(ui, "Add all", &pal).clicked() {
+                            if small_button(ui, "All as footnotes", &pal).clicked() {
                                 self.accept_all_glosses();
+                            }
+                            if small_button(ui, "All to a glossary", &pal).clicked() {
+                                self.glosses_to_glossary();
                             }
                             if small_button(ui, "Skip all", &pal).clicked() {
                                 self.glosses.clear();

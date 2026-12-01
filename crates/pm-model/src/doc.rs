@@ -737,7 +737,20 @@ pub struct Document {
     /// Ornament printed for scene breaks.
     #[serde(default = "default_ornament")]
     pub scene_break: String,
+    /// Generated table of contents (MAN-32, EXP-30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toc: Option<Toc>,
     next_id: u64,
+}
+
+/// A table of contents generated under a heading block: one entry per
+/// heading down to `depth`, with live page numbers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Toc {
+    /// The "Contents" heading the entries follow.
+    pub heading: BlockId,
+    /// Deepest heading level listed (1 = chapters only).
+    pub depth: u8,
 }
 
 impl Document {
@@ -753,11 +766,19 @@ impl Document {
             items: Vec::new(),
             sections: Vec::new(),
             scene_break: default_ornament(),
+            toc: None,
             next_id: 1,
         }
     }
 
     /// A fresh ID, unique across blocks, stories, notes and assets.
+    /// Keep `next_id` above an ID given explicitly.
+    pub fn reserve(&mut self, id: u64) {
+        if self.next_id <= id {
+            self.next_id = id + 1;
+        }
+    }
+
     pub fn fresh(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;

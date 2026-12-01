@@ -101,6 +101,8 @@ pub struct TypesetDialog {
     pub topic: String,
     /// A researched pack replacing the chosen built-in one.
     pub custom: Option<pm_model::stylepack::StylePack>,
+    /// Generate a table of contents (MAN-32).
+    pub contents: bool,
 }
 
 /// PDF export dialog state (EXP-05 presets).
@@ -1933,6 +1935,7 @@ impl App {
             research: false,
             topic: String::new(),
             custom: None,
+            contents: found.chapters + found.parts >= 3,
         });
     }
 
@@ -1988,7 +1991,14 @@ impl App {
             let _ = q.clone().apply(&mut scratch);
             cmds.push(q);
         }
-        cmds.push(pm_model::stylepack::apply(&scratch, &pack));
+        let styled = pm_model::stylepack::apply(&scratch, &pack);
+        if d.contents {
+            let _ = styled.clone().apply(&mut scratch);
+            cmds.push(styled);
+            cmds.push(pm_model::stylepack::contents_command(&scratch, 1));
+        } else {
+            cmds.push(styled);
+        }
         self.apply("Typeset manuscript", Command::Batch(cmds));
         let mut report = vec![format!(
             "Style: {} — {}",
@@ -2117,6 +2127,48 @@ impl App {
     }
 
     /// Accept every gloss as one undo step.
+    /// Put every gloss suggestion in a glossary at the back (MAN-31, MAN-24).
+    pub(crate) fn glosses_to_glossary(&mut self) {
+        let mut entries: Vec<(String, String)> = std::mem::take(&mut self.glosses)
+            .into_iter()
+            .map(|g| (g.term, g.definition))
+            .collect();
+        // Keep the entries of an existing generated glossary.
+        if let Some(story) = self.doc.stories.first() {
+            if let Some(i) = story
+                .blocks
+                .iter()
+                .position(|b| b.role.is_heading() && b.text().trim() == "Glossary")
+            {
+                for b in story.blocks[i + 1..]
+                    .iter()
+                    .take_while(|b| !b.role.is_heading())
+                {
+                    if let (Some(t), Some(rest)) = (b.runs.first(), b.runs.get(1)) {
+                        entries.push((
+                            t.text.clone(),
+                            rest.text.trim_start_matches('\u{2002}').to_string(),
+                        ));
+                    }
+                }
+            }
+        }
+        let n = entries.len();
+        let cmd = pm_model::stylepack::glossary_command(&self.doc, &entries);
+        self.apply("Glossary", cmd);
+        self.notify(format!(
+            "Glossary with {n} entr{} at the back",
+            if n == 1 { "y" } else { "ies" }
+        ));
+    }
+
+    /// Add a live table of contents (MAN-32).
+    pub(crate) fn add_contents(&mut self) {
+        let cmd = pm_model::stylepack::contents_command(&self.doc, 1);
+        self.apply("Table of contents", cmd);
+        self.notify("Table of contents added; page numbers update as you edit");
+    }
+
     pub(crate) fn accept_all_glosses(&mut self) {
         let mut scratch = self.doc.clone();
         let mut cmds = Vec::new();

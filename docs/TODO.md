@@ -17,7 +17,7 @@
 > - `pm-pdfin` — pure-Rust PDF importer (19 tests); `pm-eval` — synthetic 62-document corpus, accuracy metrics (`docs/eval.md`), page-size matrix, fuzzing, perf budgets
 > - Manual layout: text frames with threading, shapes, image frames, move/resize, jump-over text wrap (`pm-model/src/items.rs`)
 > - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
-> - Tests: **249 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
+> - Tests: **253 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
 >
 > **Manuscript autopilot in progress** (section MAN below, plan in `docs/ai-manuscript-plan.md`): offline part done (Typeset sheet, 10 house styles, rule-based detection, chapter openers, sections) and the AI part is wired: `pm-ai/src/manuscript.rs` labels inline meaning (foreign words, titles, terms, thoughts, emphasis) as character styles, suggests glosses reviewed in the Design tab (accepted = footnote), and researches a genre's conventions online with web search. Next: block semantics (MAN-12), consistency (MAN-16), pack editor (MAN-22), notes policy (MAN-24), canvas suggestion marks (MAN-52), glossary/TOC (MAN-31..34).
 >
@@ -286,12 +286,12 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 - [x] **MAN-21** "Research online": web-search-backed pack builder (Claude web search tool) returning rules plus citations; injection-safe prompt; cost cap. — ✅ DONE: research_style_pack: Opus 5.5 with web_search_20260209 (max 5 searches), pause_turn handled, JSON answer validated value by value onto a base pack, cited URLs kept in pack.sources and shown in the report; topic and web pages treated as data. Typeset sheet option "research how this kind of book is set"
 - [ ] **MAN-22** Pack editor UI: every rule with its source; save and load packs (`.pmstyle`).
 - [ ] **MAN-23** Genre and trim auto-suggestion from the manuscript profile (extends AI-04). — ◐ PARTIAL: rules pick the default pack (chapters/scene breaks → Trade fiction, many notes → Non-fiction, tables → Report); AI version not yet
-- [ ] **MAN-24** Notes policy: footnotes, chapter endnotes, book endnotes or glossary, switchable after the fact.
+- [ ] **MAN-24** Notes policy: footnotes, chapter endnotes, book endnotes or glossary, switchable after the fact. — ◐ PARTIAL: glosses go to footnotes (one by one or all) or to a back-of-book glossary; endnotes are laid out under "Notes". No after-the-fact switch between footnotes and endnotes yet
 
 **Apply and layout**
 - [x] **MAN-30** One "Typeset" command chaining all stages, with progress, cancel and a per-stage cost and time readout. — ✅ DONE: "Typeset" runs detection + smart quotes + pack as one undo step
-- [ ] **MAN-31** Glossary block generation (back matter) from accepted glosses.
-- [ ] **MAN-32** Table of contents generation from chapters (EXP-30 folded in).
+- [x] **MAN-31** Glossary block generation (back matter) from accepted glosses. — ✅ DONE: `glossary_command`: sorted "Glossary" at the back from gloss suggestions (term in bold, hanging indent), regenerated not duplicated; "All to a glossary" in the gloss review
+- [x] **MAN-32** Table of contents generation from chapters (EXP-30 folded in). — ✅ DONE: `Document.toc` + `contents_command`: reuses the manuscript's own "Contents" heading (hiding the typed list) or inserts one before the first chapter; layout lists the chapters with right-aligned page numbers and dot leaders, laid out twice so numbers are live (roman/arabic labels). Typeset sheet option (on for 3+ chapters) and "Add table of contents" button
 - [ ] **MAN-33** Polish loop (deterministic fixes first, then the assistant with layout facts), with a round cap.
 - [ ] **MAN-34** Re-typeset after edits: changing the pack or trim re-applies everything in one step, keeping accepted suggestions.
 - [x] **MAN-35** Keep the original manuscript inside the file (already done: FILE-03) for "show original". — ✅ DONE: already covered by FILE-03 (source kept in the file)
@@ -422,7 +422,7 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 - [ ] **EXP-27** Tagged PDF with reading order, alt text, headings, lists, tables; PDF/UA-1 via krilla; veraPDF validation in CI. — ◐ PARTIAL: basic structure tree (H1–H6, P, lists, quotes, captions, tables, figures with alt text), artifacts for running heads/folios; no table cells, nested lists or PDF/UA ID
 - [ ] **EXP-28** Export to images (PNG/JPEG/TIFF per page), SVG, and DOCX/Markdown of the text.
 - [ ] **EXP-29** Reflowable EPUB export from the semantic layer.
-- [ ] **EXP-30** Table of contents generated from styles, live update, PDF bookmarks (R 1.9).
+- [ ] **EXP-30** Table of contents generated from styles, live update, PDF bookmarks (R 1.9). — ◐ PARTIAL: generated table of contents with live page numbers (MAN-32); PDF bookmarks come from the outline already. No multi-level UI yet (depth is in the model)
 - [ ] **EXP-31** Index: mark entries, topic levels, page ranges, see/see-also, generate and update (R 1.9).
 - [ ] **EXP-32** Book: multi-document list with continuous numbering, shared styles sync, book-wide TOC/index/export (R 1.9).
 - [ ] **EXP-33** Cross-references to headings, figures, tables, pages; captions with automatic numbering.
