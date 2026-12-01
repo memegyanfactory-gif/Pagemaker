@@ -20,6 +20,7 @@ pub mod emit;
 pub mod eval;
 pub mod fuzz;
 pub mod lexicon;
+pub mod manuscript;
 pub mod matrix;
 pub mod metrics;
 pub mod perf;

@@ -76,7 +76,16 @@ fn run_box(g: &GlyphRun) -> Bx {
         x0: g.x,
         x1: g.x + adv,
         y0: g.y - 0.72 * g.size,
-        y1: g.y + 0.18 * g.size,
+        // A drop cap (one large capital) has no descender to speak of.
+        y1: if g.size > 24.0
+            && g.shaped.text.chars().count() <= 2
+            && g.shaped.text.chars().all(|c| !c.is_lowercase())
+            && !g.shaped.text.contains(['J', 'Q'])
+        {
+            g.y + 0.5
+        } else {
+            g.y + 0.18 * g.size
+        },
         text: g.shaped.text.clone(),
     }
 }
@@ -174,6 +183,7 @@ fn doc_letters(doc: &Document) -> HashMap<char, usize> {
         .iter()
         .flat_map(|s| s.blocks.iter())
         .chain(doc.notes.iter().flat_map(|n| n.blocks.iter()))
+        .filter(|b| !b.hidden)
     {
         letters(&b.text(), &mut m);
     }

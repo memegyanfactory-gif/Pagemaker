@@ -17,7 +17,7 @@
 > - `pm-pdfin` — pure-Rust PDF importer (19 tests); `pm-eval` — synthetic 62-document corpus, accuracy metrics (`docs/eval.md`), page-size matrix, fuzzing, perf budgets
 > - Manual layout: text frames with threading, shapes, image frames, move/resize, jump-over text wrap (`pm-model/src/items.rs`)
 > - `pm-app` — start screen, file menu, pages/outline panel, Design/Styles/AI inspector, selection, floating text editor, undo/redo, export dialog
-> - Tests: **257 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
+> - Tests: **258 passing** (`cargo test --workspace`; clippy clean). PDF import accuracy in `docs/eval.md` (headings 1.000, tables 0.965, notes 0.994, lost words 3 of 71,549).
 >
 > **Manuscript autopilot in progress** (section MAN below, plan in `docs/ai-manuscript-plan.md`): offline part done (Typeset sheet, 10 house styles, rule-based detection, chapter openers, sections) and the AI part is wired: `pm-ai/src/manuscript.rs` labels inline meaning (foreign words, titles, terms, thoughts, emphasis) as character styles, suggests glosses reviewed in the Design tab (accepted = footnote), and researches a genre's conventions online with web search. Next: block semantics (MAN-12), consistency (MAN-16), pack editor (MAN-22), notes policy (MAN-24), canvas suggestion marks (MAN-52), glossary/TOC (MAN-31..34).
 >
@@ -303,8 +303,8 @@ _Owner request 2026-11-30 — upload a manuscript; the AI understands and catego
 - [ ] **MAN-53** Privacy and cost preview before sending; works with the existing monthly cap. — ◐ PARTIAL: the Typeset sheet shows the request count and cost estimate; the monthly cap applies (Metered provider). No privacy summary for this pass yet
 
 **Quality**
-- [ ] **MAN-60** Manuscript corpus in pm-eval: generated novels, memoirs and academic chapters with ground-truth front matter, scene breaks, foreign words, terms and editorial markers.
-- [ ] **MAN-61** Metrics: structure F1, inline-kind F1, gloss precision (human-rated sample), "no text changed" (must be 100%), layout checks clean at 4 trims.
+- [ ] **MAN-60** Manuscript corpus in pm-eval: generated novels, memoirs and academic chapters with ground-truth front matter, scene breaks, foreign words, terms and editorial markers. — ◐ PARTIAL: pm-eval/src/manuscript.rs: 24 generated manuscripts with ground truth (title, front/back matter, parts, chapters in 4 heading styles, scene breaks in 5 glyphs, editorial notes, planted variants). Memoirs/academic chapters and inline-kind truth not yet
+- [ ] **MAN-61** Metrics: structure F1, inline-kind F1, gloss precision (human-rated sample), "no text changed" (must be 100%), layout checks clean at 4 trims. — ◐ PARTIAL: tests/manuscript.rs: structure scores 1.000 (floors 0.95–0.98), 0 words changed, 0 layout problems at 4 trims across all 10 house styles; results in docs/eval.md. Inline-kind F1 and gloss precision need the live AI run
 - [ ] **MAN-62** Live evaluation (ignored test, needs a key): cost and time per 100 pages.
 
 ---
