@@ -2646,6 +2646,14 @@ impl eframe::App for App {
                     self.notify("Click or drag on a page to continue the story in a new frame");
                 }
             }
+            // Clicks change the selection or caret after the page was painted.
+            if out.clicked.is_some()
+                || out.double_clicked.is_some()
+                || out.text_drag.is_some()
+                || out.clicked_empty
+            {
+                ctx.request_repaint();
+            }
             let handled = out.item_rect.is_some()
                 || out.clicked_item.is_some()
                 || out.drawn.is_some()

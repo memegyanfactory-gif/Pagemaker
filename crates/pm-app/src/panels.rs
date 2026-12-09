@@ -889,6 +889,17 @@ impl App {
                 }
             });
         let released = ctx.input(|i| i.pointer.any_released());
+        // The page was painted before this field ran: anything it changed (the
+        // text, the caret, the selection) needs one more frame to show.
+        if apply_now
+            || action.is_some()
+            || done
+            || new_sel != sel
+            || new_head != (head_now, anchor_now)
+            || self.editing.as_ref().is_some_and(|e| e.buffer != buffer)
+        {
+            ctx.request_repaint();
+        }
         if let Some(e) = &mut self.editing {
             e.selection = new_sel;
             e.head = new_head.0;
