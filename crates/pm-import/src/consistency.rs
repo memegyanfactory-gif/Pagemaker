@@ -15,6 +15,42 @@ pub enum VariantKind {
     Hyphenation,
     Spelling,
     Capitals,
+    /// A name spelt two ways ("Katherine" / "Catherine"), found by the AI (MAN-16).
+    Names,
+    /// A number or unit written two ways ("twenty-one" / "21", "per cent" / "%").
+    Numbers,
+}
+
+impl VariantKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            VariantKind::Hyphenation => "hyphenation",
+            VariantKind::Spelling => "spelling",
+            VariantKind::Capitals => "capitals",
+            VariantKind::Names => "names",
+            VariantKind::Numbers => "numbers",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<VariantKind> {
+        [
+            VariantKind::Hyphenation,
+            VariantKind::Spelling,
+            VariantKind::Capitals,
+            VariantKind::Names,
+            VariantKind::Numbers,
+        ]
+        .into_iter()
+        .find(|k| k.label() == s)
+    }
+
+    /// Forms are matched exactly (case and all), not loosely.
+    fn exact(self) -> bool {
+        matches!(
+            self,
+            VariantKind::Capitals | VariantKind::Names | VariantKind::Numbers
+        )
+    }
 }
 
 /// One word written several ways, most frequent form first.
@@ -26,11 +62,7 @@ pub struct Variant {
 
 impl Variant {
     pub fn line(&self) -> String {
-        let what = match self.kind {
-            VariantKind::Hyphenation => "hyphenation",
-            VariantKind::Spelling => "spelling",
-            VariantKind::Capitals => "capitals",
-        };
+        let what = self.kind.label();
         let forms = self
             .forms
             .iter()
@@ -204,6 +236,12 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '-' || c == '\'' || c == '\u{2019}'
 }
 
+/// After a match, an apostrophe ends the word ("Catherine's" holds
+/// "Catherine"); letters, digits and hyphens continue it.
+fn continues_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '-'
+}
+
 /// Replace whole-word `from` with `to` in `s`, matching case loosely: an
 /// initial capital is kept (sentence starts), unless the check is about
 /// capitals, where the exact form is replaced.
@@ -221,7 +259,7 @@ fn replace_word(s: &str, from: &str, to: &str, exact: bool) -> String {
         let e = a + needle.len();
         let before = s[..a].chars().next_back();
         let after = s[e..].chars().next();
-        if before.is_some_and(is_word_char) || after.is_some_and(is_word_char) {
+        if before.is_some_and(is_word_char) || after.is_some_and(continues_word) {
             out.push_str(&s[i..e]);
             i = e;
             continue;
@@ -244,15 +282,57 @@ fn replace_word(s: &str, from: &str, to: &str, exact: bool) -> String {
     out
 }
 
+/// Where the forms of `v` other than `keep` appear: (block, start, end) byte
+/// ranges, at most `limit` (marks on the page, MAN-52).
+pub fn occurrences(
+    doc: &Document,
+    v: &Variant,
+    keep: &str,
+    limit: usize,
+) -> Vec<(pm_model::doc::BlockId, usize, usize)> {
+    let mut out = Vec::new();
+    let exact = v.kind.exact();
+    for b in doc.stories.iter().flat_map(|s| s.blocks.iter()) {
+        if b.hidden || matches!(b.role, Role::Code | Role::Table | Role::SceneBreak) {
+            continue;
+        }
+        let text = b.text();
+        let hay = if exact || text.to_lowercase().len() != text.len() {
+            text.clone()
+        } else {
+            text.to_lowercase()
+        };
+        for (f, _) in &v.forms {
+            if f == keep {
+                continue;
+            }
+            let needle = if exact { f.clone() } else { f.to_lowercase() };
+            for (a, _) in hay.match_indices(&needle) {
+                let e = a + needle.len();
+                let before = text[..a].chars().next_back();
+                let after = text[e..].chars().next();
+                if before.is_some_and(is_word_char) || after.is_some_and(continues_word) {
+                    continue;
+                }
+                out.push((b.id, a, e));
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Use `keep` for every form of `v` (one undo step).
 pub fn unify(doc: &Document, v: &Variant, keep: &str) -> Command {
-    let exact = v.kind == VariantKind::Capitals;
+    let exact = v.kind.exact();
     let mut cmds = Vec::new();
     for b in doc.stories.iter().flat_map(|s| s.blocks.iter()) {
         if matches!(b.role, Role::Code | Role::Table) {
             continue;
         }
-        if exact && b.role.is_heading() {
+        if v.kind == VariantKind::Capitals && b.role.is_heading() {
             continue;
         }
         let mut runs = b.runs.clone();
@@ -264,10 +344,10 @@ pub fn unify(doc: &Document, v: &Variant, keep: &str) -> Command {
             let mut t = r.text.clone();
             for (f, _) in &v.forms {
                 if f != keep {
-                    t = if exact {
+                    t = if v.kind == VariantKind::Capitals {
                         replace_mid_sentence(&t, f, keep)
                     } else {
-                        replace_word(&t, f, keep, false)
+                        replace_word(&t, f, keep, exact)
                     };
                 }
             }
@@ -295,7 +375,7 @@ fn replace_mid_sentence(s: &str, from: &str, to: &str) -> String {
         let prev_sig = s[..a].trim_end().chars().next_back();
         let starts = prev_sig
             .is_none_or(|c| matches!(c, '.' | '!' | '?' | '\u{201c}' | '"' | ':' | '\u{2014}'));
-        if before.is_some_and(is_word_char) || after.is_some_and(is_word_char) || starts {
+        if before.is_some_and(is_word_char) || after.is_some_and(continues_word) || starts {
             out.push_str(&s[i..e]);
         } else {
             out.push_str(&s[i..a]);
@@ -362,6 +442,40 @@ mod tests {
         assert!(!d.stories[0].blocks[2].text().contains("Internet"));
         // Nothing to report in clean text.
         assert!(check(&doc(&["A calm, ordinary sentence. Another one."])).is_empty());
+    }
+
+    #[test]
+    fn names_and_numbers_are_replaced_exactly() {
+        let mut d = doc(&[
+            "Katherine met Catherine's brother. Katherine laughed.",
+            "It cost twenty-one pounds, or 21 pounds; 210 is more.",
+        ]);
+        let names = Variant {
+            kind: VariantKind::Names,
+            forms: vec![("Katherine".into(), 2), ("Catherine".into(), 1)],
+        };
+        let hits = occurrences(&d, &names, "Katherine", 10);
+        assert_eq!(hits.len(), 1);
+        unify(&d, &names, "Katherine").apply(&mut d).unwrap();
+        assert_eq!(
+            d.stories[0].blocks[0].text(),
+            "Katherine met Katherine's brother. Katherine laughed."
+        );
+        let nums = Variant {
+            kind: VariantKind::Numbers,
+            forms: vec![("21".into(), 1), ("twenty-one".into(), 1)],
+        };
+        assert_eq!(
+            occurrences(&d, &nums, "twenty-one", 10).len(),
+            1,
+            "210 is not 21"
+        );
+        unify(&d, &nums, "twenty-one").apply(&mut d).unwrap();
+        assert_eq!(
+            d.stories[0].blocks[1].text(),
+            "It cost twenty-one pounds, or twenty-one pounds; 210 is more."
+        );
+        assert_eq!(VariantKind::from_label("names"), Some(VariantKind::Names));
     }
 
     #[test]

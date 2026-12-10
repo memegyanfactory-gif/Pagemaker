@@ -7,10 +7,12 @@
 //! - front matter (dedication, contents, preface…) and back matter
 //!   (acknowledgements, about the author, glossary…) → sections
 //! - editorial markers (`[TK]`, `[insert figure]`, "NOTE TO EDITOR") → hidden
+//! - dialogue paragraphs and recipes (ingredients, method) → paragraph styles
+//!   "Dialogue", "Ingredients", "Method" (MAN-12)
 //!
 //! The AI pass (pm-ai) refines this; nothing here rewrites the author's text.
 
-use pm_model::doc::{Block, Document, Numbering, Role, Section, SectionKind};
+use pm_model::doc::{Block, BlockId, Document, Numbering, Role, Section, SectionKind};
 use pm_model::edit::Command;
 
 /// What the rules found.
@@ -24,6 +26,16 @@ pub struct Findings {
     pub front_matter: Vec<String>,
     pub back_matter: Vec<String>,
     pub editorial: Vec<String>,
+    /// Blocks hidden as notes to the editor.
+    pub hidden: Vec<BlockId>,
+    /// Paragraph styles given by the rules (dialogue, recipes, dedication…).
+    pub styled: Vec<(BlockId, String)>,
+    /// Recipes found (an ingredient list, with or without a method).
+    pub recipes: usize,
+    /// Epigraphs opening the book, a chapter or a part (quote and attribution).
+    pub epigraphs: usize,
+    /// Chapter titles on their own line after a bare chapter number.
+    pub subtitles: usize,
 }
 
 impl Findings {
@@ -57,11 +69,49 @@ impl Findings {
                 self.editorial.len()
             ));
         }
+        if self.subtitles > 0 {
+            v.push(format!(
+                "{} chapter title{} under the chapter number",
+                self.subtitles,
+                if self.subtitles == 1 { "" } else { "s" }
+            ));
+        }
+        if self.epigraphs > 0 {
+            v.push(format!(
+                "{} epigraph{} at chapter openings",
+                self.epigraphs,
+                if self.epigraphs == 1 { "" } else { "s" }
+            ));
+        }
+        let dialogue = self.count_styled("Dialogue");
+        if dialogue > 0 {
+            v.push(format!(
+                "{dialogue} paragraph{} of dialogue",
+                if dialogue == 1 { "" } else { "s" }
+            ));
+        }
+        if self.recipes > 0 {
+            v.push(format!(
+                "{} recipe{} (ingredients and method styled)",
+                self.recipes,
+                if self.recipes == 1 { "" } else { "s" }
+            ));
+        }
         v
+    }
+
+    /// Blocks the rules gave paragraph style `name`.
+    pub fn count_styled(&self, name: &str) -> usize {
+        self.styled.iter().filter(|(_, s)| s == name).count()
     }
 }
 
-const FRONT: [&str; 12] = [
+const FRONT: [&str; 17] = [
+    "also by",
+    "half title",
+    "title page",
+    "author's note",
+    "a note on the text",
     "dedication",
     "epigraph",
     "contents",
@@ -76,7 +126,12 @@ const FRONT: [&str; 12] = [
     "note on the text",
 ];
 
-const BACK: [&str; 14] = [
+const BACK: [&str; 19] = [
+    "discussion questions",
+    "reading group guide",
+    "postscript",
+    "chronology",
+    "list of contributors",
     "acknowledgements",
     "acknowledgments",
     "about the author",
@@ -149,6 +204,30 @@ fn is_number_token(w: &str) -> bool {
                 .any(|n| w == *n || w.starts_with(&format!("{n}-"))))
 }
 
+/// A line that is only a chapter number: "7", "VII", "Seven" (not ordinals).
+fn bare_number(t: &str) -> bool {
+    let t = t.trim();
+    !t.is_empty()
+        && t.chars().count() <= 9
+        && !t.contains(char::is_whitespace)
+        && is_number_token(t)
+        && !NUMBER_WORDS[23..]
+            .iter()
+            .any(|w| t.to_lowercase().starts_with(w))
+}
+
+/// An epigraph's attribution line: "— Virginia Woolf", "~ Anon." (short).
+fn is_attribution(t: &str) -> bool {
+    let t = t.trim();
+    let mut cs = t.chars();
+    matches!(cs.next(), Some('\u{2014}' | '\u{2013}' | '\u{2015}' | '~'))
+        && cs.as_str().trim_start().chars().next().is_some_and(char::is_alphabetic)
+        && t.chars().count() <= 90
+        // A dialogue dash line ends like a sentence; "— Anon." is short.
+        && !t.ends_with(['!', '?'])
+        && (!t.ends_with('.') || t.split_whitespace().last().is_some_and(|w| w.len() <= 5))
+}
+
 /// "Chapter 7", "CHAPTER SEVEN: The Storm", "Ch. 12", "7. The Storm" (short).
 fn chapter_kind(t: &str) -> Option<bool> {
     let t = t.trim();
@@ -187,9 +266,135 @@ fn is_editorial(t: &str) -> bool {
         || u.trim() == "TK"
 }
 
+/// A chapter's own title on the line after a bare "Chapter 7": short, no
+/// closing full stop, starts with a capital, not a sentence of dialogue.
+fn is_subtitle(t: &str) -> bool {
+    let t = t.trim();
+    let words = t.split_whitespace().count();
+    (1..=8).contains(&words)
+        && t.chars().count() <= 60
+        && !t.ends_with(['.', ',', ';', ':'])
+        && t.chars().next().is_some_and(char::is_uppercase)
+        && !is_dialogue(t)
+        && !is_editorial(t)
+}
+
+/// A paragraph of spoken dialogue: opens with a quotation mark that closes
+/// later in the paragraph, or with a dialogue dash ("— Bonjour, dit-il.").
+pub fn is_dialogue(t: &str) -> bool {
+    let t = t.trim();
+    let mut cs = t.chars();
+    let (Some(c0), Some(c1)) = (cs.next(), cs.next()) else {
+        return false;
+    };
+    let rest = &t[c0.len_utf8()..];
+    match c0 {
+        '"' | '\u{201c}' | '\u{201e}' => {
+            c1.is_alphanumeric() && rest.contains(['"', '\u{201d}', '\u{201c}'])
+        }
+        '\u{ab}' => rest.contains('\u{bb}'),
+        '\u{2018}' | '\'' => {
+            c1.is_uppercase() && rest[c1.len_utf8()..].contains(['\u{2019}', '\''])
+        }
+        '\u{2014}' | '\u{2015}' => {
+            let r = rest.trim_start();
+            r.len() < rest.len() && r.chars().next().is_some_and(char::is_uppercase)
+        }
+        _ => false,
+    }
+}
+
+const INGREDIENT_HEADS: [&str; 4] = [
+    "ingredients",
+    "you will need",
+    "you'll need",
+    "for the dough",
+];
+const METHOD_HEADS: [&str; 7] = [
+    "method",
+    "directions",
+    "instructions",
+    "preparation",
+    "steps",
+    "to make",
+    "how to make it",
+];
+
+/// An ingredient line: short, opens with a quantity ("2 cups flour",
+/// "½ tsp salt", "200 g butter"), no closing full stop.
+fn is_quantity_line(t: &str) -> bool {
+    let t = t.trim();
+    let first = t.chars().next();
+    t.chars().count() <= 80
+        && !t.ends_with('.')
+        && t.split_whitespace().count() >= 2
+        && first.is_some_and(|c| {
+            c.is_ascii_digit() || "\u{bd}\u{bc}\u{be}\u{2153}\u{2154}\u{215b}".contains(c)
+        })
+}
+
+/// Recipe parts by block index: "Ingredients"/"Method" lines (as `"head"`),
+/// ingredient lines and method steps. Returns the parts and the recipe count.
+fn recipe_parts(blocks: &[Block]) -> (Vec<(usize, &'static str)>, usize) {
+    #[derive(PartialEq, Clone, Copy)]
+    enum Mode {
+        Off,
+        Ingredients,
+        Method,
+    }
+    let mut out = Vec::new();
+    let mut mode = Mode::Off;
+    let mut recipes = 0;
+    let mut i = 0;
+    while i < blocks.len() {
+        let b = &blocks[i];
+        let text = b.text();
+        let k = key(&text);
+        let short = text.chars().count() <= 30;
+        if short && INGREDIENT_HEADS.contains(&k.as_str()) {
+            mode = Mode::Ingredients;
+            recipes += 1;
+            out.push((i, "head"));
+        } else if short && mode != Mode::Off && METHOD_HEADS.contains(&k.as_str()) {
+            mode = Mode::Method;
+            out.push((i, "head"));
+        } else if b.role.is_heading() || b.role == Role::SceneBreak || chapter_kind(&text).is_some()
+        {
+            mode = Mode::Off;
+        } else if mode == Mode::Ingredients && b.role == Role::Paragraph && !text.trim().is_empty()
+        {
+            out.push((i, "Ingredients"));
+        } else if mode == Mode::Method && b.role == Role::Paragraph && !text.trim().is_empty() {
+            out.push((i, "Method"));
+        } else if mode == Mode::Off && b.role == Role::Paragraph && is_quantity_line(&text) {
+            // Three or more ingredient lines in a row without a heading.
+            let n = blocks[i..]
+                .iter()
+                .take_while(|x| x.role == Role::Paragraph && is_quantity_line(&x.text()))
+                .count();
+            if n >= 3 {
+                recipes += 1;
+                for j in i..i + n {
+                    out.push((j, "Ingredients"));
+                }
+                i += n;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    (out, recipes)
+}
+
 /// Detect manuscript structure. Returns the command (empty batch when nothing
 /// was found) and the findings.
 pub fn detect(doc: &Document) -> (Command, Findings) {
+    detect_except(doc, &[])
+}
+
+/// [`detect`], leaving the paragraph style and visibility of the blocks in
+/// `keep` alone (suggestions the user turned off, MAN-34).
+pub fn detect_except(doc: &Document, keep: &[BlockId]) -> (Command, Findings) {
     let mut f = Findings::default();
     let mut cmds = Vec::new();
     let Some(story) = doc.stories.first() else {
@@ -200,6 +405,47 @@ pub fn detect(doc: &Document) -> (Command, Findings) {
         .iter()
         .any(|b| chapter_kind(&b.text()) == Some(true));
     let chapter_level = if has_parts { 2 } else { 1 };
+    // Chapters numbered by a bare "7" or "VII" line, when there are several.
+    let bare_ok = story
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.role, Role::Paragraph | Role::Heading(_)) && bare_number(&b.text()))
+        .count()
+        >= 2;
+    let kind_of =
+        |t: &str| chapter_kind(t).or_else(|| (bare_ok && bare_number(t)).then_some(false));
+    // Epigraphs opening a chapter or part (MAN-11): up to three short quoted
+    // paragraphs right after the heading, closed by an attribution line.
+    let mut epigraph: Vec<usize> = Vec::new();
+    for (i, b) in story.blocks.iter().enumerate() {
+        let t = b.text();
+        // The book's title line (i == 0) can carry an epigraph too.
+        if !(i == 0 || b.role.is_heading() || kind_of(&t).is_some()) {
+            continue;
+        }
+        let rest = &story.blocks[i + 1..];
+        if let Some(a) = rest.iter().take(4).position(|x| is_attribution(&x.text())) {
+            let quote = &rest[..a];
+            let short = !quote.is_empty()
+                && quote.iter().all(|x| {
+                    matches!(x.role, Role::Paragraph | Role::BlockQuote)
+                        && x.text().chars().count() <= 400
+                        && kind_of(&x.text()).is_none()
+                })
+                && quote
+                    .iter()
+                    .map(|x| x.text().chars().count())
+                    .sum::<usize>()
+                    <= 600;
+            if short {
+                f.epigraphs += 1;
+                epigraph.extend(i + 1..=i + 1 + a);
+            }
+        }
+    }
+    let (recipe, recipes) = recipe_parts(&story.blocks);
+    f.recipes = recipes;
+    let recipe_at = |i: usize| recipe.iter().find(|(j, _)| *j == i).map(|(_, k)| *k);
     let mut first_chapter: Option<usize> = None;
     let mut back_start: Option<usize> = None;
     let mut front_start: Option<usize> = None;
@@ -210,7 +456,7 @@ pub fn detect(doc: &Document) -> (Command, Findings) {
         let k0 = key(&text);
         let heading_like = b.role.is_heading()
             || (text.chars().count() <= 40
-                && (FRONT.contains(&k0.as_str()) || chapter_kind(&text).is_some()));
+                && (FRONT.contains(&k0.as_str()) || kind_of(&text).is_some()));
         if heading_like {
             under = match k0.as_str() {
                 "dedication" if first_chapter.is_none() => Some("Dedication"),
@@ -218,9 +464,14 @@ pub fn detect(doc: &Document) -> (Command, Findings) {
                 _ => None,
             };
         } else if let Some(st) = under {
-            if b.role == Role::Paragraph && b.style.is_none() && !text.trim().is_empty() {
+            if b.role == Role::Paragraph
+                && b.style.is_none()
+                && !text.trim().is_empty()
+                && !keep.contains(&b.id)
+            {
                 let mut x = b.clone();
                 x.style = Some(st.to_string());
+                f.styled.push((b.id, st.to_string()));
                 cmds.push(Command::ReplaceBlock { block: Box::new(x) });
                 continue;
             }
@@ -243,7 +494,7 @@ pub fn detect(doc: &Document) -> (Command, Findings) {
             });
             f.scene_breaks += 1;
         } else if matches!(b.role, Role::Paragraph | Role::Heading(_)) {
-            match chapter_kind(&text) {
+            match kind_of(&text) {
                 Some(true) => {
                     set(&mut nb, &|x| x.role = Role::Heading(1));
                     f.parts += 1;
@@ -270,19 +521,72 @@ pub fn detect(doc: &Document) -> (Command, Findings) {
                     }
                     back_start.get_or_insert(i);
                     f.back_matter.push(text.trim().to_string());
-                } else if matches!(k.as_str(), "prologue" | "introduction" | "epilogue")
-                    && !b.role.is_heading()
+                } else if matches!(
+                    k.as_str(),
+                    "prologue" | "prelude" | "introduction" | "interlude" | "coda" | "epilogue"
+                ) && !b.role.is_heading()
                 {
                     set(&mut nb, &|x| x.role = Role::Heading(chapter_level));
-                    if k != "epilogue" {
+                    if !matches!(k.as_str(), "epilogue" | "coda" | "interlude") {
                         first_chapter.get_or_insert(i);
                     }
                 }
             }
         }
-        if !b.hidden && is_editorial(&text) {
+        // Block kinds (MAN-12): epigraphs, recipes, then dialogue.
+        let free = b.role == Role::Paragraph
+            && b.style.is_none()
+            && !keep.contains(&b.id)
+            && !is_editorial(&text)
+            && nb.is_none();
+        let quote_free = b.role == Role::BlockQuote
+            && b.style.is_none()
+            && !keep.contains(&b.id)
+            && nb.is_none();
+        // A bare chapter number followed by the chapter's own title line,
+        // then the text (MAN-11).
+        let after_bare_chapter = i > 0 && {
+            let p = &story.blocks[i - 1].text();
+            kind_of(p) == Some(false) && p.split_whitespace().count() <= 3
+        };
+        let text_follows = story.blocks.get(i + 1).is_some_and(|n| {
+            let t = n.text();
+            let t = t.trim_end();
+            kind_of(t).is_none()
+                && (t.chars().count() > 60
+                    || t.ends_with(['.', '!', '?', '"', '\u{201d}', '\u{2019}']))
+        });
+        if free && after_bare_chapter && text_follows && is_subtitle(&text) {
+            set(&mut nb, &|x| x.style = Some("Chapter subtitle".into()));
+            f.styled.push((b.id, "Chapter subtitle".into()));
+            f.subtitles += 1;
+        } else if epigraph.contains(&i) && (free || quote_free) {
+            set(&mut nb, &|x| x.style = Some("Epigraph".into()));
+            f.styled.push((b.id, "Epigraph".into()));
+        } else {
+            match recipe_at(i) {
+                Some("head") => {
+                    if b.role == Role::Paragraph {
+                        let l = (chapter_level + 1).min(6);
+                        set(&mut nb, &|x| x.role = Role::Heading(l));
+                    }
+                }
+                Some(kind) if free => {
+                    set(&mut nb, &|x| x.style = Some(kind.to_string()));
+                    f.styled.push((b.id, kind.to_string()));
+                }
+                Some(_) => {}
+                None if free && is_dialogue(&text) => {
+                    set(&mut nb, &|x| x.style = Some("Dialogue".into()));
+                    f.styled.push((b.id, "Dialogue".into()));
+                }
+                None => {}
+            }
+        }
+        if !b.hidden && is_editorial(&text) && !keep.contains(&b.id) {
             set(&mut nb, &|x| x.hidden = true);
             f.editorial.push(text.chars().take(60).collect());
+            f.hidden.push(b.id);
         }
         if let Some(x) = nb {
             if &x != b {
@@ -299,7 +603,7 @@ pub fn detect(doc: &Document) -> (Command, Findings) {
         if before_structure
             && (1..=10).contains(&words)
             && !t.trim_end().ends_with(['.', ',', ';', ':'])
-            && chapter_kind(&t).is_none()
+            && kind_of(&t).is_none()
         {
             f.title = Some(t.trim().to_string());
             if b0.role != Role::Heading(1) || (doc.meta.title != t.trim()) {
@@ -407,6 +711,139 @@ mod tests {
         inv.apply(&mut d).unwrap();
         assert_eq!(d, before);
         assert!(!f.lines().is_empty());
+    }
+
+    #[test]
+    fn bare_numbers_epigraphs_and_interludes() {
+        let d = doc(&[
+            "The Salt Road",
+            "Also by",
+            "Northern Lights",
+            "1",
+            "\u{201c}All journeys have secret destinations.\u{201d}",
+            "\u{2014} Martin Buber",
+            "The road ran west.",
+            "2",
+            "It rained for a week.",
+            "Interlude",
+            "A pause.",
+            "3",
+            "I was 7 when we left.",
+            "Discussion Questions",
+            "Why west?",
+        ]);
+        let (cmd, f) = detect(&d);
+        assert_eq!(f.chapters, 3, "{f:?}");
+        assert_eq!(f.epigraphs, 1);
+        assert_eq!(f.title.as_deref(), Some("The Salt Road"));
+        assert_eq!(f.front_matter, vec!["Also by"]);
+        assert_eq!(f.back_matter, vec!["Discussion Questions"]);
+        assert!(f.lines().iter().any(|l| l.contains("1 epigraph")));
+        let mut d2 = d.clone();
+        cmd.apply(&mut d2).unwrap();
+        let b = &d2.stories[0].blocks;
+        assert_eq!(b[3].role, Role::Heading(1));
+        assert_eq!(b[4].style.as_deref(), Some("Epigraph"));
+        assert_eq!(b[5].style.as_deref(), Some("Epigraph"));
+        assert_eq!(b[6].style, None);
+        assert!(b[9].role.is_heading(), "interlude");
+        assert_eq!(
+            b[12].role,
+            Role::Paragraph,
+            "a sentence with a number stays prose"
+        );
+        // One bare number alone is not a chapter.
+        let (_, f) = detect(&doc(&["Count", "7", "Seven days passed."]));
+        assert_eq!(f.chapters, 0);
+    }
+
+    #[test]
+    fn book_epigraph_and_chapter_subtitles() {
+        let d = doc(&[
+            "The Salt Road",
+            "\u{201c}All journeys have secret destinations.\u{201d}",
+            "\u{2014} Martin Buber",
+            "Chapter One",
+            "The Storm",
+            "The road ran west and the rain came on.",
+            "Chapter Two",
+            "Harbour Lights",
+            "It rained for a week.",
+            "Chapter 3: The Weir",
+            "Rain.",
+            "Then the sun.",
+        ]);
+        let (cmd, f) = detect(&d);
+        assert_eq!(f.epigraphs, 1, "epigraph after the title");
+        assert_eq!(f.subtitles, 2);
+        assert_eq!(
+            f.count_styled("Dialogue"),
+            0,
+            "an attribution is not dialogue"
+        );
+        let mut d2 = d.clone();
+        cmd.apply(&mut d2).unwrap();
+        let b = &d2.stories[0].blocks;
+        assert_eq!(b[1].style.as_deref(), Some("Epigraph"));
+        assert_eq!(b[2].style.as_deref(), Some("Epigraph"));
+        assert_eq!(b[4].style.as_deref(), Some("Chapter subtitle"));
+        assert_eq!(b[5].style, None);
+        assert_eq!(b[7].style.as_deref(), Some("Chapter subtitle"));
+        assert_eq!(b[10].style, None, "a titled chapter has no subtitle line");
+        assert!(f.lines().iter().any(|l| l.contains("2 chapter titles")));
+    }
+
+    #[test]
+    fn dialogue_and_recipes_get_paragraph_styles() {
+        let d = doc(&[
+            "Chapter One",
+            "\u{201c}Come in,\u{201d} she said. \u{201c}The kettle is on.\u{201d}",
+            "\"Thank you,\" he said.",
+            "\u{2014} Bonjour, dit-il.",
+            "The room was warm. \"Quotes\" mid-paragraph do not count.",
+            "\u{201c}Moby-Dick",
+            "Chapter Two",
+            "Soda bread",
+            "Ingredients",
+            "450 g plain flour",
+            "1 tsp bicarbonate of soda",
+            "400 ml buttermilk",
+            "Method",
+            "Heat the oven to 200 \u{b0}C.",
+            "Mix, shape and bake for 40 minutes.",
+            "Chapter Three",
+            "2 eggs",
+            "100 g sugar",
+            "\u{bd} cup milk",
+            "Whisk everything together.",
+        ]);
+        let (cmd, f) = detect(&d);
+        assert_eq!(f.count_styled("Dialogue"), 3, "{:?}", f.styled);
+        assert_eq!(f.count_styled("Ingredients"), 6);
+        assert_eq!(f.count_styled("Method"), 2);
+        assert_eq!(f.recipes, 2);
+        assert!(f
+            .lines()
+            .iter()
+            .any(|l| l.contains("3 paragraphs of dialogue")));
+        assert!(f.lines().iter().any(|l| l.contains("2 recipes")));
+        let mut d2 = d.clone();
+        let before: Vec<String> = d.stories[0].blocks.iter().map(|b| b.text()).collect();
+        cmd.apply(&mut d2).unwrap();
+        let b = &d2.stories[0].blocks;
+        assert_eq!(b[1].style.as_deref(), Some("Dialogue"));
+        assert_eq!(b[4].style, None);
+        assert_eq!(b[5].style, None, "an unclosed quote is not dialogue");
+        assert!(b[8].role.is_heading() && b[12].role.is_heading());
+        assert_eq!(b[9].style.as_deref(), Some("Ingredients"));
+        assert_eq!(b[13].style.as_deref(), Some("Method"));
+        assert_eq!(b[18].style.as_deref(), Some("Ingredients"));
+        assert_eq!(b[19].style, None);
+        let after: Vec<String> = b.iter().map(|b| b.text()).collect();
+        assert_eq!(before, after, "words unchanged");
+        // Blocks the user turned off are left alone.
+        let (_, f2) = detect_except(&d, &[b[1].id]);
+        assert_eq!(f2.count_styled("Dialogue"), 2);
     }
 
     #[test]

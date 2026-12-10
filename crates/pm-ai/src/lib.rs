@@ -16,6 +16,7 @@
 pub mod anthropic;
 pub mod assistant;
 pub mod config;
+pub mod editorial;
 pub mod error;
 pub mod keys;
 pub mod layout;

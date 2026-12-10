@@ -30,6 +30,7 @@ pub mod manuscript;
 mod markdown;
 mod odt;
 mod rtf;
+pub mod suggest;
 mod text;
 mod xml;
 

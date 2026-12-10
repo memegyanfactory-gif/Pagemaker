@@ -16,7 +16,7 @@ use crate::{layout, FlowOptions, Fonts, LayoutCache, LayoutResult};
 use pm_text::font::FontBook;
 
 /// Name of the tightened body style.
-pub const TIGHT: &str = "Body tight";
+pub const TIGHT: &str = pm_model::stylepack::TIGHT_STYLE;
 /// Letter spacing of the tight style, thousandths of an em.
 const TIGHT_TRACKING: f32 = -5.0;
 /// Most lines a chapter may leave alone on its last page.
@@ -131,7 +131,9 @@ pub fn polish(
                     .rev()
                     .filter(|id| {
                         doc.block(**id).is_some_and(|b| {
-                            b.role == Role::Paragraph && b.style.is_none() && !b.hidden
+                            b.role == Role::Paragraph
+                                && pm_model::stylepack::is_body_like(b.style.as_deref())
+                                && !b.hidden
                         })
                     })
                     .copied()
@@ -202,6 +204,117 @@ pub fn polish(
         }
     }
     (Command::Batch(cmds), out)
+}
+
+/// Name of the loosened body style (one line more than the optimum), used by
+/// the AI follow-up to push more lines onto a chapter's last page.
+pub const LOOSE: &str = pm_model::stylepack::LOOSE_STYLE;
+
+/// A chapter still ending with a runt, as facts for the AI follow-up
+/// (MAN-33): its paragraphs that may change, last first, with their line
+/// counts and first words.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Remaining {
+    pub heading: BlockId,
+    pub title: String,
+    pub lines_on_last_page: usize,
+    pub paragraphs: Vec<(BlockId, usize, String)>,
+}
+
+/// Chapters of `doc` that still end with a runt.
+pub fn remaining(
+    doc: &Document,
+    book: &FontBook,
+    fonts: &Fonts,
+    opts: &FlowOptions,
+) -> Vec<Remaining> {
+    let r = layout(doc, book, fonts, &mut LayoutCache::default(), opts);
+    let todo = runts(doc, &r);
+    let mut lines: HashMap<BlockId, Vec<usize>> = HashMap::new();
+    for l in &r.lines {
+        lines.entry(l.block).or_default().push(l.page);
+    }
+    let mut out = Vec::new();
+    for (head, blocks) in chapters(doc).into_iter().filter(|(h, _)| todo.contains(h)) {
+        let last = blocks
+            .iter()
+            .flat_map(|b| lines.get(b).cloned().unwrap_or_default())
+            .max()
+            .unwrap_or(0);
+        let on_last = blocks
+            .iter()
+            .flat_map(|b| lines.get(b).cloned().unwrap_or_default())
+            .filter(|p| *p == last)
+            .count();
+        let paragraphs = blocks
+            .iter()
+            .rev()
+            .filter_map(|id| {
+                let b = doc.block(*id)?;
+                let plain = b.role == Role::Paragraph
+                    && !b.hidden
+                    && (pm_model::stylepack::is_body_like(b.style.as_deref())
+                        || matches!(b.style.as_deref(), Some(TIGHT) | Some(LOOSE)));
+                plain.then(|| {
+                    let words: String = b
+                        .text()
+                        .split_whitespace()
+                        .take(6)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    (*id, lines.get(id).map_or(0, Vec::len), words)
+                })
+            })
+            .take(12)
+            .collect();
+        out.push(Remaining {
+            heading: head,
+            title: doc.block(head).map(|b| b.text()).unwrap_or_default(),
+            lines_on_last_page: on_last,
+            paragraphs,
+        });
+    }
+    out
+}
+
+/// Set paragraphs one line tighter (`-1`) or looser (`+1`) through the
+/// visible "Body tight" / "Body loose" styles (added when missing).
+pub fn fixes_command(doc: &Document, fixes: &[(BlockId, i8)]) -> Command {
+    let mut cmds = Vec::new();
+    let mut styles = doc.styles.clone();
+    let mut add = |name: &str, looseness: i8, tracking: f32| {
+        if styles.named(name).is_none() {
+            let mut st = styles.body.clone();
+            st.tracking = (st.tracking + tracking).clamp(-40.0, 40.0);
+            st.looseness = looseness;
+            styles.custom.push(NamedStyle {
+                name: name.into(),
+                based_on: None,
+                next: None,
+                style: st,
+            });
+        }
+    };
+    add(TIGHT, -1, TIGHT_TRACKING);
+    add(LOOSE, 1, 5.0);
+    if styles != doc.styles {
+        cmds.push(Command::SetStyles(Box::new(styles)));
+    }
+    for (id, d) in fixes {
+        let style = match d {
+            d if *d < 0 => Some(TIGHT.to_string()),
+            d if *d > 0 => Some(LOOSE.to_string()),
+            _ => None,
+        };
+        cmds.push(Command::SetBlockStyle { block: *id, style });
+    }
+    Command::Batch(cmds)
+}
+
+/// How many chapters end with a runt.
+pub fn runt_count(doc: &Document, book: &FontBook, fonts: &Fonts, opts: &FlowOptions) -> usize {
+    let r = layout(doc, book, fonts, &mut LayoutCache::default(), opts);
+    runts(doc, &r).len()
 }
 
 #[cfg(test)]
@@ -275,5 +388,34 @@ mod tests {
         assert!(!p.lines().is_empty());
         inv.apply(&mut d).unwrap();
         assert!(d.stories[0].blocks.iter().all(|b| b.style.is_none()));
+    }
+
+    #[test]
+    fn remaining_runts_are_described_and_fixes_apply() {
+        let mut book = FontBook::default();
+        let fonts = pm_text::font::load_bundled(&mut book).unwrap();
+        let mut d = doc_with_runt().expect("a document with runt chapter endings");
+        let opts = FlowOptions::default();
+        let rest = remaining(&d, &book, &fonts, &opts);
+        assert_eq!(rest.len(), 2);
+        assert_eq!(runt_count(&d, &book, &fonts, &opts), 2);
+        let r = &rest[0];
+        assert!(r.lines_on_last_page <= RUNT_LINES && r.lines_on_last_page > 0);
+        assert!(r.title.starts_with("Chapter"));
+        assert!(!r.paragraphs.is_empty() && r.paragraphs[0].1 > 0);
+        let fixes: Vec<(BlockId, i8)> = vec![(r.paragraphs[0].0, 1), (r.paragraphs[1].0, -1)];
+        let before: Vec<String> = d.stories[0].blocks.iter().map(|b| b.text()).collect();
+        fixes_command(&d, &fixes).apply(&mut d).unwrap();
+        assert_eq!(
+            d.block(r.paragraphs[0].0).unwrap().style.as_deref(),
+            Some(LOOSE)
+        );
+        assert_eq!(
+            d.block(r.paragraphs[1].0).unwrap().style.as_deref(),
+            Some(TIGHT)
+        );
+        assert_eq!(d.styles.named(LOOSE).unwrap().looseness, 1);
+        let after: Vec<String> = d.stories[0].blocks.iter().map(|b| b.text()).collect();
+        assert_eq!(before, after);
     }
 }

@@ -606,7 +606,10 @@ fn manuscript_typeset_flow() {
         "dashes"
     );
     shot(&mut h, "22-typeset-done");
-    assert!(!h.state().variants.is_empty(), "e-mail / email reported");
+    assert!(
+        pending_count(h.state(), "Written more than one way") > 0,
+        "e-mail / email reported"
+    );
     h.get_by_label("Use email").click();
     h.run_steps(4);
     let all: String = h.state().doc.stories[0]
@@ -623,6 +626,14 @@ fn manuscript_typeset_flow() {
         .blocks
         .iter()
         .all(|x| x.role != pm_model::doc::Role::SceneBreak));
+}
+
+/// Manuscript suggestions in report group `group` still waiting for review.
+fn pending_count(app: &crate::app::App, group: &str) -> usize {
+    pm_import::suggest::state(&app.doc)
+        .pending()
+        .filter(|s| s.group() == group)
+        .count()
 }
 
 #[test]
@@ -705,7 +716,7 @@ fn ai_reading_applies_styles_and_glosses() {
             .runs
             .iter()
             .any(|r| r.text == "Schadenfreude" && r.char_style.as_deref() == Some("Foreign")));
-        assert_eq!(app.glosses.len(), 1);
+        assert_eq!(pending_count(app, "Glosses"), 1);
         assert!(app
             .manuscript_report
             .iter()
@@ -716,7 +727,7 @@ fn ai_reading_applies_styles_and_glosses() {
     h.get_by_label("Add as footnote").click();
     h.run_steps(4);
     let app = h.state();
-    assert!(app.glosses.is_empty());
+    assert_eq!(pending_count(app, "Glosses"), 0);
     assert_eq!(app.doc.notes.len(), notes + 1);
     assert!(app
         .doc
@@ -847,4 +858,261 @@ fn caret_on_the_page_click_type_arrows_and_selection() {
     h.run_steps(3);
     let sel = h.state().editing.as_ref().unwrap().selection.unwrap();
     assert!(sel.0 <= 1 && sel.1 >= w - 1, "drag selection {sel:?}");
+}
+
+/// Import a short manuscript with dialogue, typeset it, and feed an AI
+/// reading (a title, a gloss) through the job channel.
+fn typeset_with_ai_reading(h: &mut Harness<App>) -> pm_model::doc::BlockId {
+    use pm_ai::manuscript::{Gloss, InlineSpan, Understanding};
+    open_sample(h);
+    let mut text = String::new();
+    for c in ["One", "Two", "Three"] {
+        text.push_str(&format!("Chapter {c}\n\n"));
+        text.push_str("The evening was long and the fire burned low in the grate.\n\n");
+        text.push_str("She read Moby-Dick again. The kist stood by the door.\n\n");
+        text.push_str("\u{201c}Come in,\u{201d} she said. \u{201c}The kettle is on.\u{201d}\n\n");
+        text.push_str("* * *\n\nMorning came.\n\n");
+    }
+    h.state_mut()
+        .import_bytes(text.into_bytes(), std::path::PathBuf::from("kist.txt"));
+    wait_for_job(h);
+    h.run_steps(4);
+    h.get_by_label("Typeset").click();
+    h.run_steps(4);
+    let (id, body) = {
+        let b = h.state().doc.stories[0]
+            .blocks
+            .iter()
+            .find(|b| b.text().contains("Moby-Dick"))
+            .unwrap();
+        (b.id, b.text())
+    };
+    let at = |t: &str| body.find(t).unwrap();
+    let u = Understanding {
+        spans: vec![InlineSpan {
+            block: id,
+            start: at("Moby-Dick"),
+            end: at("Moby-Dick") + 9,
+            kind: "Title".into(),
+            text: "Moby-Dick".into(),
+        }],
+        glosses: vec![Gloss {
+            block: id,
+            term: "kist".into(),
+            at: at("kist") + 4,
+            definition: "A wooden chest (Scots).".into(),
+        }],
+        batches: 1,
+        ..Default::default()
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(crate::app::JobResult::Understand {
+        result: Ok(u),
+        spend: pm_ai::Spend::default(),
+    })
+    .unwrap();
+    h.state_mut().job = Some(crate::app::Job {
+        label: "AI is reading the manuscript".into(),
+        rx,
+        progress: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        started: std::time::Instant::now(),
+    });
+    h.run_steps(6);
+    id
+}
+
+fn has_title(app: &App, id: pm_model::doc::BlockId) -> bool {
+    app.doc
+        .block(id)
+        .unwrap()
+        .runs
+        .iter()
+        .any(|r| r.text == "Moby-Dick" && r.char_style.as_deref() == Some("Title"))
+}
+
+fn dialogue_count(app: &App) -> usize {
+    app.doc.stories[0]
+        .blocks
+        .iter()
+        .filter(|b| b.style.as_deref() == Some("Dialogue"))
+        .count()
+}
+
+/// MAN-51: grouped report with per-item toggles, group toggles, "Show me"
+/// and gloss placement; MAN-34: re-typeset keeps decisions in one step.
+#[test]
+fn manuscript_report_toggles_show_me_and_retypeset() {
+    use pm_model::manuscript::{Status, SuggestionKind};
+    let mut h = harness();
+    let id = typeset_with_ai_reading(&mut h);
+    assert!(has_title(h.state(), id));
+    assert_eq!(dialogue_count(h.state()), 3, "rules styled the dialogue");
+    let groups = pm_import::suggest::state(&h.state().doc).groups();
+    assert!(
+        groups.iter().any(|g| g.0 == "Dialogue" && g.1 == 3),
+        "{groups:?}"
+    );
+    assert!(groups.iter().any(|g| g.0 == "Title"));
+    shot(&mut h, "24-manuscript-report");
+
+    // Open the Dialogue group and turn the first paragraph off.
+    h.get_by_label_contains("Dialogue (3 of 3 on)").click();
+    h.run_steps(3);
+    let first = pm_import::suggest::state(&h.state().doc)
+        .suggestions
+        .iter()
+        .find(|s| s.group() == "Dialogue")
+        .unwrap()
+        .clone();
+    let label: String = h
+        .state()
+        .doc
+        .block(first.block)
+        .unwrap()
+        .text()
+        .chars()
+        .take(36)
+        .collect();
+    h.get_all_by_label(&label).next().unwrap().click();
+    h.run_steps(3);
+    assert_eq!(dialogue_count(h.state()), 2, "one paragraph turned off");
+    assert_eq!(h.state().doc.block(first.block).unwrap().style, None);
+
+    // "Show me" scrolls to the block and selects it.
+    h.get_all_by_label("Show me")
+        .next()
+        .unwrap()
+        .click_accesskit();
+    h.run_steps(3);
+    assert_eq!(h.state().selected, Some(first.block));
+    assert_eq!(h.state().ms.flash, Some(first.id));
+
+    // The gloss goes to the endnotes.
+    h.get_by_label("Add as endnote").click_accesskit();
+    h.run_steps(3);
+    assert_eq!(h.state().doc.notes.len(), 1);
+    assert_eq!(
+        h.state().doc.notes[0].kind,
+        pm_model::doc::NoteKind::Endnote
+    );
+
+    // Re-typeset with another house style in one undo step: the title and
+    // the endnote stay, the turned-off dialogue stays off.
+    let before_retypeset = h.state().doc.clone();
+    let packs = h.state().all_packs();
+    let lit = packs
+        .iter()
+        .position(|p| p.name == "Literary fiction")
+        .unwrap();
+    h.state_mut().ms.pack = Some(lit);
+    h.get_by_role_and_label(eframe::egui::accesskit::Role::Button, "Re-typeset")
+        .click_accesskit();
+    h.run_steps(4);
+    {
+        let app = h.state();
+        let st = pm_import::suggest::state(&app.doc);
+        assert_eq!(st.pack.as_ref().unwrap().name, "Literary fiction");
+        assert!(has_title(app, id), "accepted AI style kept");
+        assert_eq!(dialogue_count(app), 2, "turned-off paragraph stays off");
+        assert_eq!(app.doc.notes.len(), 1, "accepted gloss kept");
+        assert!(st.suggestions.iter().any(
+            |s| matches!(s.kind, SuggestionKind::Gloss { .. }) && s.status == Status::Accepted
+        ));
+        let words = |d: &pm_model::doc::Document| -> Vec<String> {
+            d.stories[0].blocks.iter().map(|b| b.text()).collect()
+        };
+        assert_eq!(
+            words(&app.doc),
+            words(&before_retypeset),
+            "no words changed"
+        );
+    }
+    key(&mut h, Key::Z, Modifiers::COMMAND);
+    assert_eq!(
+        h.state().doc.manuscript,
+        before_retypeset.manuscript,
+        "one undo step"
+    );
+    assert_eq!(h.state().doc.styles, before_retypeset.styles);
+}
+
+/// MAN-52: marks on the page, clicked for an accept/reject popover; the page
+/// redraws in the very next frame.
+#[test]
+fn suggestion_marks_open_a_popover_that_decides() {
+    let mut h = harness();
+    let id = typeset_with_ai_reading(&mut h);
+    let marks = h.state_mut().suggestion_marks();
+    let st = pm_import::suggest::state(&h.state().doc);
+    let title = st
+        .suggestions
+        .iter()
+        .find(|s| s.group() == "Title")
+        .unwrap()
+        .id;
+    let gloss = st
+        .suggestions
+        .iter()
+        .find(|s| s.group() == "Glosses")
+        .unwrap()
+        .id;
+    assert!(marks.iter().any(|m| m.id == gloss), "pending gloss marked");
+    let m = *marks
+        .iter()
+        .find(|m| m.id == title)
+        .expect("AI title marked");
+    // Bring the mark into view, then click it.
+    h.state_mut().canvas.scroll_to_page = Some(m.page);
+    h.run_steps(4);
+    let p = page_point(
+        &h,
+        m.page,
+        m.rect.x + m.rect.w / 2.0,
+        m.rect.y + m.rect.h / 2.0,
+    );
+    click_at(&mut h, p, false);
+    assert_eq!(h.state().ms.popover.map(|x| x.0), Some(title));
+    shot(&mut h, "25-suggestion-popover");
+    h.get_by_label("Turn off").click();
+    h.step();
+    assert!(
+        h.ctx.has_requested_repaint(),
+        "the page is redrawn after deciding in the popover"
+    );
+    h.run_steps(3);
+    assert!(h.state().ms.popover.is_none());
+    assert!(!has_title(h.state(), id), "style turned off");
+    let marks = h.state_mut().suggestion_marks();
+    assert!(!marks.iter().any(|m| m.id == title), "no mark once off");
+    // Marks can be hidden.
+    h.state_mut().ms.marks = false;
+    assert!(h.state_mut().suggestion_marks().is_empty());
+}
+
+/// MAN-53: with "Ask before sending" on, AI passes wait behind a summary of
+/// what would be sent; cancelling sends nothing and redraws at once.
+#[test]
+fn privacy_summary_before_sending() {
+    let mut h = harness();
+    typeset_with_ai_reading(&mut h);
+    {
+        let app = h.state_mut();
+        app.ai.api_key = Some(pm_ai::ApiKey::new("test-key-not-used".to_string()));
+        app.ai.ask_before_sending = true;
+        app.ask_ai(vec![crate::manuscript_ui::AiTask::Consistency]);
+    }
+    h.run_steps(3);
+    assert!(h.state().job.is_none(), "nothing sent before consent");
+    h.get_by_label("Before sending to the AI");
+    h.get_by_label_contains("no sentences");
+    h.get_by_label_contains("Not sent:");
+    h.get_by_label_contains("Estimated cost");
+    shot(&mut h, "26-privacy-summary");
+    h.get_by_label("Cancel").click();
+    h.step();
+    assert!(h.ctx.has_requested_repaint(), "the window closes at once");
+    h.run_steps(2);
+    assert!(h.state().ms.confirm.is_none());
+    assert!(h.state().job.is_none() && h.state().ms.queue.is_empty());
 }

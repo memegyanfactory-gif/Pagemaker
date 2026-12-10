@@ -83,6 +83,9 @@ pub struct Overlay<'a> {
     /// Caret (true) and selection rectangles of the text being edited:
     /// (page, rect in page points).
     pub marks: Vec<(usize, pm_layout::Rect, bool)>,
+    /// Manuscript suggestion marks (MAN-52): (page, text rect in page points,
+    /// colour, emphasised), drawn as an underline.
+    pub suggestions: Vec<(usize, pm_layout::Rect, Color32, bool)>,
     pub selected: Option<BlockId>,
     /// Blocks to review after an import (low confidence).
     pub flagged: &'a [BlockId],
@@ -536,6 +539,27 @@ impl Canvas {
             } else {
                 painter.rect_filled(sr, CornerRadius::ZERO, pal.accent.gamma_multiply(0.28));
             }
+        }
+        for (pi, r, color, strong) in &overlay.suggestions {
+            let Some(pos) = self.placements.get(*pi).copied() else {
+                continue;
+            };
+            let tl = self.to_screen(origin, pos);
+            let sr = Rect::from_min_size(
+                tl + vec2(r.x as f32, r.y as f32) * self.zoom,
+                vec2(r.w as f32, r.h as f32) * self.zoom,
+            );
+            if !sr.intersects(rect) {
+                continue;
+            }
+            if *strong {
+                painter.rect_filled(sr, CornerRadius::ZERO, color.gamma_multiply(0.18));
+            }
+            let y = sr.bottom() + 1.0;
+            painter.line_segment(
+                [pos2(sr.left(), y), pos2(sr.right(), y)],
+                Stroke::new(if *strong { 2.5 } else { 1.5 }, *color),
+            );
         }
         // Drop textures for pages that no longer exist.
         let n = layout.pages.len();

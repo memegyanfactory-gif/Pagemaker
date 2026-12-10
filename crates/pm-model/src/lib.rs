@@ -5,6 +5,7 @@ pub mod doc;
 pub mod edit;
 pub mod import;
 pub mod items;
+pub mod manuscript;
 pub mod page;
 pub mod stylepack;
 pub mod templates;

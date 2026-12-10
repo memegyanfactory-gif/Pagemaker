@@ -15,8 +15,20 @@ use crate::units::Pt;
 /// pass labels text with these names; the pack decides how they look.
 pub const INLINE_KINDS: [&str; 6] = ["Foreign", "Title", "Term", "Thought", "Emphasis", "Lead-in"];
 
-/// Paragraph-style names created for block kinds (MAN-12).
-pub const BLOCK_KINDS: [&str; 5] = ["Epigraph", "Verse", "Letter", "Dedication", "Sidebar"];
+/// Paragraph-style names created for block kinds (MAN-12). "Dialogue" is
+/// set like the body (so a pack can change it in one place); "Ingredients"
+/// and "Method" are the two halves of a recipe.
+pub const BLOCK_KINDS: [&str; 9] = [
+    "Epigraph",
+    "Verse",
+    "Letter",
+    "Dedication",
+    "Sidebar",
+    "Dialogue",
+    "Ingredients",
+    "Method",
+    "Chapter subtitle",
+];
 
 /// Named paragraph styles for the block kinds, derived from the body style.
 pub fn block_styles(styles: &StyleSheet) -> Vec<crate::doc::NamedStyle> {
@@ -74,7 +86,46 @@ pub fn block_styles(styles: &StyleSheet) -> Vec<crate::doc::NamedStyle> {
             s.space_after = Pt(lead * 0.5);
             s.align = Align::Left;
         }),
+        mk("Dialogue", &|s| {
+            s.first_line_indent = body.first_line_indent;
+        }),
+        mk("Ingredients", &|s| {
+            s.align = Align::Left;
+            s.left_indent = Pt(b);
+            s.space_before = Pt::ZERO;
+            s.space_after = Pt::ZERO;
+            s.hyphenate = false;
+            s.keep_together = true;
+        }),
+        mk("Chapter subtitle", &|s| {
+            s.italic = true;
+            s.font_size = Pt(b * 1.1);
+            s.leading = Pt(lead * 1.1);
+            s.align = Align::Center;
+            s.space_before = Pt::ZERO;
+            s.space_after = Pt(lead * 1.5);
+            s.hyphenate = false;
+            s.keep_with_next = true;
+        }),
+        mk("Method", &|s| {
+            s.align = Align::Left;
+            s.space_before = Pt::ZERO;
+            s.space_after = Pt(lead * 0.4);
+        }),
     ]
+}
+
+/// Paragraph styles the lead-in, polish and AI passes treat as plain body
+/// text (rules may have tagged them; they look like the body).
+pub fn is_body_like(style: Option<&str>) -> bool {
+    matches!(style, None | Some("Dialogue"))
+}
+
+/// Paragraph styles that sit between a chapter heading and its first
+/// paragraph (subtitle, epigraph); that paragraph still opens the chapter
+/// (drop cap, lead-in, no indent).
+pub fn is_opening_matter(style: Option<&str>) -> bool {
+    matches!(style, Some("Chapter subtitle" | "Epigraph"))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -370,6 +421,11 @@ pub fn apply(doc: &Document, pack: &StylePack) -> Command {
             styles.body.space_after = Pt(styles.body.leading.0 * 0.5);
         }
     }
+    // Dialogue is set exactly like the final body (MAN-12).
+    let body = styles.body.clone();
+    if let Some(d) = styles.custom.iter_mut().find(|c| c.name == "Dialogue") {
+        d.style = body;
+    }
     // Chapter openers.
     let level = pack.chapter_level.clamp(1, 6) as usize;
     let text_h = (setup.size.height - setup.margins.top - setup.margins.bottom).0;
@@ -386,12 +442,18 @@ pub fn apply(doc: &Document, pack: &StylePack) -> Command {
     // Lead-in small caps on the first words after each chapter heading.
     if let Some(story) = doc.stories.first() {
         let chapter = Role::Heading(level as u8);
-        for w in story.blocks.windows(2) {
-            if w[0].role == chapter
-                && w[1].role == Role::Paragraph
-                && w[1].style.is_none()
-                && pack.lead_in_words > 0
-            {
+        for (i, head) in story.blocks.iter().enumerate() {
+            if head.role != chapter || pack.lead_in_words == 0 {
+                continue;
+            }
+            let Some(first) = story.blocks[i + 1..]
+                .iter()
+                .find(|b| !b.hidden && !is_opening_matter(b.style.as_deref()))
+            else {
+                continue;
+            };
+            let w = [head, first];
+            if w[1].role == Role::Paragraph && is_body_like(w[1].style.as_deref()) {
                 let text = w[1].text();
                 let skip = usize::from(pack.drop_cap_lines >= 2);
                 let mut end = 0;
@@ -502,6 +564,28 @@ mod tests {
     use crate::doc::{Run, StyleSheet};
     use crate::edit::History;
     use crate::page::{find_preset, PageSetup};
+
+    #[test]
+    fn every_pack_creates_the_block_kind_styles() {
+        let mut d = Document::new(
+            PageSetup::for_preset(&find_preset("A5").unwrap()),
+            StyleSheet::book(Pt(10.0)),
+        );
+        let s = d.add_story();
+        d.push_block(s, Role::Paragraph, vec![Run::plain("Text.")]);
+        for pack in builtin_packs() {
+            let mut x = d.clone();
+            apply(&x, &pack).apply(&mut x).unwrap();
+            for k in BLOCK_KINDS {
+                assert!(x.styles.named(k).is_some(), "{}: {k}", pack.name);
+            }
+            let body = x.styles.body.clone();
+            let dlg = x.styles.named("Dialogue").unwrap();
+            assert_eq!(dlg, &body, "dialogue set like the body");
+            let ing = x.styles.named("Ingredients").unwrap();
+            assert!(ing.keep_together && !ing.hyphenate, "{}", pack.name);
+        }
+    }
 
     #[test]
     fn packs_apply_and_undo() {
@@ -665,29 +749,27 @@ pub fn glossary_command(doc: &Document, entries: &[(String, String)]) -> Command
         })
         .min()
         .unwrap_or(1);
-    // Replace an earlier generated glossary (heading + its entries).
-    let mut index = story.blocks.len();
-    if let Some(i) = story
-        .blocks
-        .iter()
-        .position(|b| b.role.is_heading() && heading_key(&b.text()) == "glossary")
-    {
-        index = i;
-        cmds.push(Command::Delete {
-            block: story.blocks[i].id,
-        });
-        for b in story.blocks[i + 1..]
-            .iter()
-            .take_while(|b| !b.role.is_heading())
-        {
-            cmds.push(Command::Delete { block: b.id });
+    // Replace the entries of an earlier glossary, keeping its heading (a
+    // section may start there).
+    let mut blocks = Vec::new();
+    let (heading, index) = match glossary_heading(doc) {
+        Some(i) => {
+            for b in glossary_entries(story, i) {
+                cmds.push(Command::Delete { block: b.id });
+            }
+            (story.blocks[i].id, i + 1)
         }
-    }
-    let mut blocks = vec![Block::new(
-        BlockId(0),
-        Role::Heading(level),
-        vec![Run::plain("Glossary")],
-    )];
+        None => {
+            let mut scratch = doc.clone();
+            let id = BlockId(scratch.fresh());
+            blocks.push(Block::new(
+                id,
+                Role::Heading(level),
+                vec![Run::plain("Glossary")],
+            ));
+            (id, story.blocks.len())
+        }
+    };
     for (term, def) in list {
         let mut t = Run::plain(term.clone());
         t.emphasis.bold = true;
@@ -721,6 +803,118 @@ pub fn glossary_command(doc: &Document, entries: &[(String, String)]) -> Command
             style: st,
         });
         cmds.push(Command::SetStyles(Box::new(styles)));
+    }
+    // The glossary is back matter: it opens a back section unless one
+    // already started before it (MAN-14).
+    if !doc.sections.is_empty() {
+        let pos = |id: crate::doc::BlockId| story.blocks.iter().position(|b| b.id == id);
+        let at = pos(heading).unwrap_or(story.blocks.len());
+        let covered = doc
+            .sections
+            .iter()
+            .any(|s| s.kind == SectionKind::Back && pos(s.start).is_some_and(|p| p <= at));
+        if !covered {
+            let mut sections = doc.sections.clone();
+            sections.push(Section {
+                start: heading,
+                kind: SectionKind::Back,
+                numbering: Numbering::Arabic,
+                restart: false,
+            });
+            cmds.push(Command::SetSections(sections));
+        }
+    }
+    Command::Batch(cmds)
+}
+
+/// Index of the glossary heading in the main story.
+fn glossary_heading(doc: &Document) -> Option<usize> {
+    doc.stories
+        .first()?
+        .blocks
+        .iter()
+        .position(|b| b.role.is_heading() && heading_key(&b.text()) == "glossary")
+}
+
+/// The entry blocks under the glossary heading at `i`.
+fn glossary_entries(
+    story: &crate::doc::Story,
+    i: usize,
+) -> impl Iterator<Item = &crate::doc::Block> {
+    story.blocks[i + 1..]
+        .iter()
+        .take_while(|b| !b.role.is_heading())
+}
+
+/// Entries of the generated glossary as (term, definition).
+pub fn glossary_list(doc: &Document) -> Vec<(String, String)> {
+    let (Some(story), Some(i)) = (doc.stories.first(), glossary_heading(doc)) else {
+        return Vec::new();
+    };
+    glossary_entries(story, i)
+        .filter_map(|b| {
+            let t = b.runs.first()?;
+            let rest: String = b.runs[1..].iter().map(|r| r.text.as_str()).collect();
+            Some((
+                t.text.clone(),
+                rest.trim_start_matches('\u{2002}').to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// Remove the generated glossary (heading, entries and the section it opened).
+pub fn remove_glossary_command(doc: &Document) -> Command {
+    let mut cmds = Vec::new();
+    let (Some(story), Some(i)) = (doc.stories.first(), glossary_heading(doc)) else {
+        return Command::Batch(cmds);
+    };
+    let heading = story.blocks[i].id;
+    if doc.sections.iter().any(|s| s.start == heading) {
+        let sections = doc
+            .sections
+            .iter()
+            .filter(|s| s.start != heading)
+            .cloned()
+            .collect();
+        cmds.push(Command::SetSections(sections));
+    }
+    for b in glossary_entries(story, i) {
+        cmds.push(Command::Delete { block: b.id });
+    }
+    cmds.push(Command::Delete { block: heading });
+    Command::Batch(cmds)
+}
+
+/// Name of the tightened body style the polish pass uses (pm-layout).
+pub const TIGHT_STYLE: &str = "Body tight";
+/// Name of the loosened body style the AI polish follow-up uses (pm-layout).
+pub const LOOSE_STYLE: &str = "Body loose";
+
+/// Undo what a pack and the polish pass derived, so a new pack can be applied
+/// cleanly (MAN-34): lead-in small caps and the tight and loose body styles. Text and
+/// every other style stay.
+pub fn strip_derived(doc: &Document) -> Command {
+    let mut cmds = Vec::new();
+    for b in doc.stories.iter().flat_map(|s| s.blocks.iter()) {
+        if b.runs
+            .iter()
+            .any(|r| r.char_style.as_deref() == Some("Lead-in"))
+        {
+            let mut runs = b.runs.clone();
+            for r in &mut runs {
+                if r.char_style.as_deref() == Some("Lead-in") {
+                    r.char_style = None;
+                }
+            }
+            cmds.push(Command::SetRuns { block: b.id, runs });
+        }
+        if matches!(b.style.as_deref(), Some(TIGHT_STYLE | LOOSE_STYLE)) {
+            cmds.push(Command::SetBlockStyle {
+                block: b.id,
+                style: None,
+            });
+        }
     }
     Command::Batch(cmds)
 }
@@ -794,6 +988,69 @@ mod backmatter_tests {
         let texts: Vec<String> = d.stories[0].blocks.iter().map(|b| b.text()).collect();
         assert_eq!(texts.iter().filter(|t| *t == "Glossary").count(), 1);
         assert!(texts.last().unwrap().starts_with("kist"));
+        assert_eq!(
+            glossary_list(&d),
+            vec![("kist".to_string(), "A chest.".to_string())]
+        );
+    }
+
+    #[test]
+    fn glossary_opens_a_back_section_and_can_be_removed() {
+        let mut d = doc();
+        let first = d.stories[0].blocks[0].id;
+        let ch = d.stories[0].blocks[3].id;
+        d.sections = vec![
+            Section {
+                start: first,
+                kind: SectionKind::Front,
+                numbering: Numbering::Roman,
+                restart: true,
+            },
+            Section {
+                start: ch,
+                kind: SectionKind::Body,
+                numbering: Numbering::Arabic,
+                restart: true,
+            },
+        ];
+        let before = d.clone();
+        let e = vec![("kist".to_string(), "A chest.".to_string())];
+        glossary_command(&d, &e).apply(&mut d).unwrap();
+        let heading = d.stories[0]
+            .blocks
+            .iter()
+            .find(|b| b.text() == "Glossary")
+            .unwrap()
+            .id;
+        assert_eq!(d.sections.len(), 3);
+        assert_eq!(d.sections[2].start, heading);
+        assert_eq!(d.sections[2].kind, SectionKind::Back);
+        // Regenerating keeps the heading, so the section stays valid.
+        glossary_command(&d, &e).apply(&mut d).unwrap();
+        assert_eq!(d.sections.len(), 3);
+        assert!(d.block(heading).is_some());
+        remove_glossary_command(&d).apply(&mut d).unwrap();
+        assert_eq!(d.sections, before.sections);
+        assert_eq!(d.stories[0].blocks.len(), before.stories[0].blocks.len());
+    }
+
+    #[test]
+    fn strip_derived_removes_lead_ins_and_tight_style() {
+        let mut d = doc();
+        let p = d.stories[0].blocks[4].id;
+        let mut lead = Run::plain("Te");
+        lead.char_style = Some("Lead-in".into());
+        let mut b = d.block(p).unwrap().clone();
+        b.runs = vec![lead, Run::plain("xt.")];
+        b.style = Some(TIGHT_STYLE.into());
+        Command::ReplaceBlock { block: Box::new(b) }
+            .apply(&mut d)
+            .unwrap();
+        strip_derived(&d).apply(&mut d).unwrap();
+        let b = d.block(p).unwrap();
+        assert!(b.runs.iter().all(|r| r.char_style.is_none()));
+        assert_eq!(b.style, None);
+        assert_eq!(b.text(), "Text.");
     }
 }
 

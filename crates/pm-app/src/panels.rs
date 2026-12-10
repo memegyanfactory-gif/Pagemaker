@@ -934,6 +934,7 @@ impl App {
             let mut load = false;
             let mut open = true;
             let mut go = false;
+            let mut suggest_style = false;
             egui::Window::new("Typeset this manuscript")
                 .collapsible(false)
                 .resizable(false)
@@ -1016,7 +1017,20 @@ impl App {
                         ui.add_enabled_ui(ai_on, |ui| {
                             ui.checkbox(&mut d.understand, "AI: mark foreign words, titles, thoughts and terms; suggest glosses")
                                 .on_hover_text("Claude reads the text chapter by chapter. It only labels words; it never changes them. Glosses wait for your review.");
+                            ui.checkbox(&mut d.consistency, "AI: check names and numbers written more than one way")
+                                .on_hover_text("Only a list of names and numbers is sent, not the text. Fixes wait for your review.");
                             ui.checkbox(&mut d.research, "AI: research how this kind of book is set (web search)");
+                            ui.horizontal(|ui| {
+                                if small_button(ui, "AI: suggest a style", &pal)
+                                    .on_hover_text("Claude reads the opening and the book's outline and picks a house style and trim")
+                                    .clicked()
+                                {
+                                    suggest_style = true;
+                                }
+                                if !d.genre_reason.is_empty() {
+                                    hint(ui, &d.genre_reason, &pal);
+                                }
+                            });
                             if d.research {
                                 ui.horizontal(|ui| {
                                     ui.label("Kind of book");
@@ -1026,9 +1040,19 @@ impl App {
                         });
                         if !ai_on {
                             hint(ui, "Add a Claude API key in the AI tab to use the AI options.", &pal);
-                        } else if d.understand {
-                            let (n, _, usd) = pm_ai::manuscript::estimate(&self.doc, &self.ai);
-                            hint(ui, &format!("Reading: about {n} request(s), roughly ${usd:.2}"), &pal);
+                        } else if d.understand || d.consistency {
+                            // What leaves the machine, before anything is sent (MAN-53).
+                            let mut tasks = Vec::new();
+                            if d.understand {
+                                tasks.push(crate::manuscript_ui::AiTask::Read);
+                            }
+                            if d.consistency {
+                                tasks.push(crate::manuscript_ui::AiTask::Consistency);
+                            }
+                            tasks.push(crate::manuscript_ui::AiTask::Polish(1));
+                            for l in self.privacy_lines(&tasks) {
+                                hint(ui, &format!("• {l}"), &pal);
+                            }
                         }
                     });
                     ui.add_space(10.0);
@@ -1048,7 +1072,10 @@ impl App {
                     d.editing = true;
                 }
             }
-            if go {
+            if suggest_style {
+                self.typeset = Some(d.clone());
+                self.ask_ai(vec![crate::manuscript_ui::AiTask::Genre]);
+            } else if go {
                 self.typeset = None;
                 self.run_typeset(&d);
             } else if !open {

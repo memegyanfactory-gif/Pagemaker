@@ -87,6 +87,11 @@ pub enum JobResult {
         result: Result<pm_ai::manuscript::Understanding, String>,
         spend: Spend,
     },
+    /// Follow-up manuscript passes: consistency, style suggestion, polish.
+    Manuscript {
+        result: Result<crate::manuscript_ui::ManuscriptJob, String>,
+        spend: Spend,
+    },
 }
 
 pub struct Job {
@@ -115,6 +120,10 @@ pub struct TypesetDialog {
     pub contents: bool,
     /// The style editor is open (MAN-22).
     pub editing: bool,
+    /// AI: names and numbers written more than one way (MAN-16).
+    pub consistency: bool,
+    /// Why the AI suggested the chosen style (MAN-23).
+    pub genre_reason: String,
 }
 
 /// Folder of saved house styles.
@@ -211,10 +220,8 @@ pub struct App {
     pub(crate) typeset: Option<TypesetDialog>,
     /// Manuscript report lines (MAN-51).
     pub(crate) manuscript_report: Vec<String>,
-    /// Gloss suggestions waiting for review (MAN-13).
-    pub(crate) glosses: Vec<pm_ai::manuscript::Gloss>,
-    /// Words written more than one way (MAN-16).
-    pub(crate) variants: Vec<pm_import::consistency::Variant>,
+    /// Manuscript autopilot UI: marks, popover, AI queue (MAN-51..53).
+    pub(crate) ms: crate::manuscript_ui::ManuscriptUi,
     /// Saved house styles (data folder `styles/*.pmstyle`, MAN-22).
     pub(crate) user_packs: Vec<pm_model::stylepack::StylePack>,
     /// Installed font families, scanned on a worker thread at start-up.
@@ -326,8 +333,7 @@ impl App {
             margins_linked: false,
             typeset: None,
             manuscript_report: Vec::new(),
-            glosses: Vec::new(),
-            variants: Vec::new(),
+            ms: Default::default(),
             user_packs: if persistent {
                 load_user_packs()
             } else {
@@ -1493,18 +1499,17 @@ impl App {
                     let _ = self.spend.save(&spend_path());
                 }
                 match result {
-                    Ok(u) => {
-                        let cmd = pm_ai::manuscript::understanding_command(&self.doc, &u);
-                        if !matches!(&cmd, Command::Batch(v) if v.is_empty()) {
-                            self.apply("AI inline styles", cmd);
-                        }
-                        self.manuscript_report.extend(u.lines());
-                        self.glosses = u.glosses;
-                        self.right_tab = 0;
-                        self.notify(format!("AI read the manuscript (${:.2})", u.usd));
-                    }
+                    Ok(u) => self.understanding_done(u),
                     Err(e) => self.notify(format!("AI reading failed: {e}")),
                 }
+                self.run_queue();
+            }
+            JobResult::Manuscript { result, spend } => {
+                self.spend = spend;
+                if self.persistent {
+                    let _ = self.spend.save(&spend_path());
+                }
+                self.manuscript_job_done(result);
             }
             JobResult::Assistant {
                 result,
@@ -2092,117 +2097,13 @@ impl App {
             custom: None,
             contents: found.chapters + found.parts >= 3,
             editing: false,
+            consistency: self.ai.is_configured(),
+            genre_reason: String::new(),
         });
     }
 
-    /// Typeset: rule-based manuscript detection + style pack, one undo step (MAN-30).
-    pub(crate) fn run_typeset(&mut self, d: &TypesetDialog) {
-        self.finish_edit();
-        if d.research && d.custom.is_none() && self.ai.is_configured() && !d.topic.trim().is_empty()
-        {
-            self.start_research(d.clone());
-            return;
-        }
-        let mut pack = match &d.custom {
-            Some(p) => p.clone(),
-            None => {
-                let all = self.all_packs();
-                all[d.pack.min(all.len() - 1)].clone()
-            }
-        };
-        if d.trim.is_some() {
-            pack.trim = d.trim.clone();
-        }
-        pack.smart_quotes = d.smart_quotes;
-        let (detect, found) = pm_import::manuscript::detect(&self.doc);
-        // Build the pack command against the document as detection leaves it.
-        let mut scratch = self.doc.clone();
-        let _ = detect.clone().apply(&mut scratch);
-        let mut cmds = vec![detect];
-        if pack.smart_quotes {
-            let lang = if scratch.meta.language.is_empty() {
-                "en".to_string()
-            } else {
-                scratch.meta.language.clone()
-            };
-            let mut quoted = Vec::new();
-            for b in scratch.stories.iter().flat_map(|s| s.blocks.iter()) {
-                if b.role == Role::Code {
-                    continue;
-                }
-                let mut runs = b.runs.clone();
-                let mut changed = false;
-                for r in &mut runs {
-                    if r.emphasis.code {
-                        continue;
-                    }
-                    let t = pm_text::smart_punctuation(&r.text, &lang);
-                    if t != r.text {
-                        r.text = t;
-                        changed = true;
-                    }
-                }
-                if changed {
-                    quoted.push(Command::SetRuns { block: b.id, runs });
-                }
-            }
-            let q = Command::Batch(quoted);
-            let _ = q.clone().apply(&mut scratch);
-            cmds.push(q);
-        }
-        let styled = pm_model::stylepack::apply(&scratch, &pack);
-        let _ = styled.clone().apply(&mut scratch);
-        cmds.push(styled);
-        if d.contents {
-            let c = pm_model::stylepack::contents_command(&scratch, 1);
-            let _ = c.clone().apply(&mut scratch);
-            cmds.push(c);
-        }
-        // Deterministic polish on the typeset result (MAN-33), same undo step.
-        let (polish, polished) = pm_layout::polish::polish(
-            &scratch,
-            &self.book,
-            &self.fonts,
-            &FlowOptions::default(),
-            4,
-        );
-        cmds.push(polish);
-        self.apply("Typeset manuscript", Command::Batch(cmds));
-        let mut report = vec![format!(
-            "Style: {} — {}",
-            pack.name,
-            pm_model::stylepack::summary(&pack)
-        )];
-        report.extend(found.lines());
-        if found.lines().is_empty() {
-            report.push("No chapter headings or scene breaks were recognised; the style was applied to the existing structure.".into());
-        }
-        if !pack.sources.is_empty() {
-            report.push(format!(
-                "Researched from {} source(s): {}",
-                pack.sources.len(),
-                pack.sources
-                    .iter()
-                    .take(3)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
-        }
-        self.manuscript_report = report;
-        self.glosses.clear();
-        self.variants = pm_import::consistency::check(&self.doc);
-        self.manuscript_report.extend(polished.lines());
-        self.right_tab = 0;
-        self.canvas.fit_requested = true;
-        self.notify(format!("Typeset as {}", pack.name));
-        if d.understand && self.ai.is_configured() {
-            self.start_understanding();
-        }
-    }
-
     /// Research a kind of book online, then typeset with the result (MAN-21).
-    fn start_research(&mut self, d: TypesetDialog) {
+    pub(crate) fn start_research(&mut self, d: TypesetDialog) {
         if self.job.is_some() {
             self.notify("The AI is busy; try again in a moment");
             return;
@@ -2234,114 +2135,6 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
             started: Instant::now(),
         });
-    }
-
-    /// Label inline meaning and collect gloss suggestions (MAN-10..16).
-    pub(crate) fn start_understanding(&mut self) {
-        if self.job.is_some() {
-            self.notify("The AI is busy; run the reading again from the manuscript report");
-            return;
-        }
-        let doc = self.doc.clone();
-        let cfg = self.ai.clone();
-        let spend = self.spend.clone();
-        let (tx, rx) = channel();
-        let (n, _, usd) = pm_ai::manuscript::estimate(&doc, &cfg);
-        let progress = Arc::new(Mutex::new(format!(
-            "Reading the manuscript (about {n} part(s), ~${usd:.2})…"
-        )));
-        let cancel = Arc::new(AtomicBool::new(false));
-        let (p2, c2) = (progress.clone(), cancel.clone());
-        std::thread::spawn(move || {
-            let (result, spend) = match pm_ai::connect(&cfg, spend.clone()) {
-                Ok(p) => {
-                    let r = pm_ai::manuscript::understand(
-                        &p,
-                        &cfg,
-                        &doc,
-                        &|done, total| {
-                            if let Ok(mut m) = p2.lock() {
-                                *m = format!("Reading the manuscript ({done}/{total})…");
-                            }
-                        },
-                        &c2,
-                    )
-                    .map_err(|e| e.to_string());
-                    (r, p.spend())
-                }
-                Err(e) => (Err(e.to_string()), spend),
-            };
-            let _ = tx.send(JobResult::Understand { result, spend });
-        });
-        self.job = Some(Job {
-            label: "AI is reading the manuscript".into(),
-            rx,
-            progress,
-            cancel,
-            started: Instant::now(),
-        });
-    }
-
-    /// Accept one gloss suggestion as a footnote (MAN-13).
-    pub(crate) fn accept_gloss(&mut self, i: usize) {
-        if i >= self.glosses.len() {
-            return;
-        }
-        let g = self.glosses.remove(i);
-        match pm_ai::manuscript::gloss_command(&self.doc, &g, pm_model::doc::NoteKind::Footnote) {
-            Some(cmd) => self.apply("Add gloss", cmd),
-            None => self.notify(format!(
-                "\u{201c}{}\u{201d} is no longer in the text",
-                g.term
-            )),
-        }
-    }
-
-    /// Accept every gloss as one undo step.
-    /// Put every gloss suggestion in a glossary at the back (MAN-31, MAN-24).
-    pub(crate) fn glosses_to_glossary(&mut self) {
-        let mut entries: Vec<(String, String)> = std::mem::take(&mut self.glosses)
-            .into_iter()
-            .map(|g| (g.term, g.definition))
-            .collect();
-        // Keep the entries of an existing generated glossary.
-        if let Some(story) = self.doc.stories.first() {
-            if let Some(i) = story
-                .blocks
-                .iter()
-                .position(|b| b.role.is_heading() && b.text().trim() == "Glossary")
-            {
-                for b in story.blocks[i + 1..]
-                    .iter()
-                    .take_while(|b| !b.role.is_heading())
-                {
-                    if let (Some(t), Some(rest)) = (b.runs.first(), b.runs.get(1)) {
-                        entries.push((
-                            t.text.clone(),
-                            rest.text.trim_start_matches('\u{2002}').to_string(),
-                        ));
-                    }
-                }
-            }
-        }
-        let n = entries.len();
-        let cmd = pm_model::stylepack::glossary_command(&self.doc, &entries);
-        self.apply("Glossary", cmd);
-        self.notify(format!(
-            "Glossary with {n} entr{} at the back",
-            if n == 1 { "y" } else { "ies" }
-        ));
-    }
-
-    /// Use one form of an inconsistently written word everywhere (MAN-16).
-    pub(crate) fn unify_variant(&mut self, i: usize, keep: String) {
-        if i >= self.variants.len() {
-            return;
-        }
-        let v = self.variants.remove(i);
-        let cmd = pm_import::consistency::unify(&self.doc, &v, &keep);
-        self.apply("Consistent spelling", cmd);
-        self.notify(format!("\u{201c}{keep}\u{201d} used throughout"));
     }
 
     /// Built-in house styles followed by the user's saved ones.
@@ -2429,25 +2222,6 @@ impl App {
         let cmd = pm_model::stylepack::contents_command(&self.doc, 1);
         self.apply("Table of contents", cmd);
         self.notify("Table of contents added; page numbers update as you edit");
-    }
-
-    pub(crate) fn accept_all_glosses(&mut self) {
-        let mut scratch = self.doc.clone();
-        let mut cmds = Vec::new();
-        for g in std::mem::take(&mut self.glosses) {
-            if let Some(c) =
-                pm_ai::manuscript::gloss_command(&scratch, &g, pm_model::doc::NoteKind::Footnote)
-            {
-                if c.clone().apply(&mut scratch).is_ok() {
-                    cmds.push(c);
-                }
-            }
-        }
-        if !cmds.is_empty() {
-            let n = cmds.len();
-            self.apply("Add glosses", Command::Batch(cmds));
-            self.notify(format!("Added {n} gloss(es) as footnotes"));
-        }
     }
 
     pub(crate) fn open_export_dialog(&mut self) {
@@ -2608,8 +2382,17 @@ impl eframe::App for App {
             } else {
                 self.caret_marks()
             };
+            let suggestions = self
+                .suggestion_marks()
+                .into_iter()
+                .map(|m| {
+                    let strong = self.ms.flash == Some(m.id);
+                    (m.page, m.rect, m.color, strong)
+                })
+                .collect();
             let overlay = Overlay {
                 marks,
+                suggestions,
                 selected: self.selected,
                 flagged: &self.flagged,
                 editing: self.editing.as_ref().map(|e| e.block),
@@ -2668,7 +2451,15 @@ impl eframe::App for App {
                     }
                     self.caret_click(p, x, y, true, false);
                 }
+            } else if let Some((p, x, y, id)) = out
+                .clicked
+                .filter(|_| self.editing.is_none())
+                .and_then(|(p, x, y)| self.mark_at(p, x, y).map(|id| (p, x, y, id)))
+            {
+                // A suggestion mark: accept/reject popover (MAN-52).
+                self.open_popover(id, p, x, y);
             } else if let Some((p, x, y)) = out.clicked {
+                self.ms.popover = None;
                 let b = self.layout.block_at(p, x, y);
                 let editing = self.editing.as_ref().map(|e| e.block);
                 let shift = ui.input(|i| i.modifiers.shift);
@@ -2691,6 +2482,8 @@ impl eframe::App for App {
             self.text_editor(ui);
         });
         self.dialogs(&ctx);
+        self.popover_ui(&ctx);
+        self.confirm_ui(&ctx);
         if self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }

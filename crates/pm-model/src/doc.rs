@@ -749,6 +749,10 @@ pub struct Document {
     /// Generated table of contents (MAN-32, EXP-30).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub toc: Option<Toc>,
+    /// Manuscript autopilot: the house style applied and every suggestion
+    /// with the user's decision (MAN-34, MAN-51).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manuscript: Option<Box<crate::manuscript::ManuscriptState>>,
     next_id: u64,
 }
 
@@ -776,6 +780,7 @@ impl Document {
             sections: Vec::new(),
             scene_break: default_ornament(),
             toc: None,
+            manuscript: None,
             next_id: 1,
         }
     }

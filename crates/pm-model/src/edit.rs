@@ -55,6 +55,8 @@ pub enum Command {
     SetSections(Vec<crate::doc::Section>),
     /// Set or remove the generated table of contents.
     SetToc(Option<crate::doc::Toc>),
+    /// Set or clear the manuscript autopilot state (suggestions, MAN-34).
+    SetManuscript(Option<Box<crate::manuscript::ManuscriptState>>),
     /// Set every note's kind (footnotes ↔ endnotes, MAN-24); the inverse
     /// restores each note's previous kind.
     SetNoteKinds(Vec<(crate::doc::NoteId, crate::doc::NoteKind)>),
@@ -203,6 +205,9 @@ impl Command {
                 Command::SetSections(std::mem::replace(&mut doc.sections, s))
             }
             Command::SetToc(t) => Command::SetToc(std::mem::replace(&mut doc.toc, t)),
+            Command::SetManuscript(m) => {
+                Command::SetManuscript(std::mem::replace(&mut doc.manuscript, m))
+            }
             Command::SetNoteKinds(kinds) => {
                 let mut old = Vec::with_capacity(kinds.len());
                 for (id, k) in kinds {

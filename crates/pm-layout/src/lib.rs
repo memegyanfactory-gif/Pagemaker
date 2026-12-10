@@ -850,7 +850,13 @@ fn plan_blocks(ctx: &Ctx, cache: &mut LayoutCache, blocks: &[Block]) -> Vec<Plan
     for (bi, block) in blocks.iter().enumerate() {
         ctx.cur_block.set(Some(block.id));
         let style = styles.for_block(block);
-        let prev = bi.checked_sub(1).map(|i| blocks[i].role);
+        // The block before, skipping notes kept out of print and a chapter's
+        // subtitle or epigraph: the first paragraph of a chapter still opens it.
+        let prev = blocks[..bi]
+            .iter()
+            .rev()
+            .find(|b| !b.hidden && !pm_model::stylepack::is_opening_matter(b.style.as_deref()))
+            .map(|b| b.role);
         let is_list = |r: Option<Role>| matches!(r, Some(Role::ListItem { .. }));
         let mut plan = Plan::empty(block.id);
         plan.space_before = style.space_before.0;
@@ -979,8 +985,9 @@ fn plan_blocks(ctx: &Ctx, cache: &mut LayoutCache, blocks: &[Block]) -> Vec<Plan
             _ => {
                 // Following typographic convention, the first paragraph after a
                 // heading, list, quote or figure is not indented.
+                let body_like = pm_model::stylepack::is_body_like(block.style.as_deref());
                 let indent = if block.role == Role::Paragraph
-                    && block.style.is_none()
+                    && body_like
                     && prev != Some(Role::Paragraph)
                 {
                     0.0
@@ -988,11 +995,10 @@ fn plan_blocks(ctx: &Ctx, cache: &mut LayoutCache, blocks: &[Block]) -> Vec<Plan
                     style.first_line_indent.0
                 };
                 // Drop cap on the first paragraph after a heading that asks for one.
-                let cap_lines =
-                    match prev.filter(|_| block.role == Role::Paragraph && block.style.is_none()) {
-                        Some(r @ Role::Heading(_)) => styles.for_role(r).drop_cap_lines,
-                        _ => 0,
-                    };
+                let cap_lines = match prev.filter(|_| block.role == Role::Paragraph && body_like) {
+                    Some(r @ Role::Heading(_)) => styles.for_role(r).drop_cap_lines,
+                    _ => 0,
+                };
                 let indent = if cap_lines >= 2 { 0.0 } else { indent };
                 plan.units = ctx.text_units_cap(
                     cache,
@@ -3706,6 +3712,38 @@ mod tests {
             "next paragraph (baseline {}) runs into the cap (baseline {})",
             next.y,
             cap.y
+        );
+    }
+
+    #[test]
+    fn subtitle_and_dialogue_still_open_the_chapter_with_a_drop_cap() {
+        let mut st = StyleSheet::book(Pt(10.0));
+        st.headings[0].drop_cap_lines = 3;
+        st.custom = pm_model::stylepack::block_styles(&st);
+        let mut d = Document::new(setup("A5"), st);
+        let s = d.add_story();
+        d.push_block(s, Role::Heading(1), vec![Run::plain("One")]);
+        let sub = d.push_block(s, Role::Paragraph, vec![Run::plain("The Storm")]);
+        let dlg = d.push_block(
+            s,
+            Role::Paragraph,
+            vec![Run::plain(
+                "Come in, she said, and the kettle sang on the stove all evening long.",
+            )],
+        );
+        for (id, name) in [(sub, "Chapter subtitle"), (dlg, "Dialogue")] {
+            let mut b = d.block(id).unwrap().clone();
+            b.style = Some(name.into());
+            pm_model::edit::Command::ReplaceBlock { block: Box::new(b) }
+                .apply(&mut d)
+                .unwrap();
+        }
+        d.assign_ids();
+        let (r, _, _) = run(&d);
+        let p = &r.pages[0];
+        assert!(
+            p.runs.iter().any(|g| g.shaped.text == "C"),
+            "dialogue after the subtitle gets the drop cap"
         );
     }
 

@@ -7,6 +7,7 @@ mod app;
 mod canvas;
 mod caret;
 mod inspector;
+mod manuscript_ui;
 mod panels;
 mod pdf;
 mod settings;
