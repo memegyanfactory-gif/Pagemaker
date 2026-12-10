@@ -268,6 +268,8 @@ fn roman(s: &str) -> Option<u32> {
 }
 
 /// Detect "1.", "2)", "(3)", "a)", "iv.", "•", "-", "*" followed by a space or tab.
+/// An em dash is not a marker: in prose it opens an attribution ("— Anon.")
+/// or a line of dialogue.
 pub(crate) fn typed_marker(text: &str) -> Option<Marker> {
     let t = text;
     let after = |marker_len: usize| -> Option<usize> {
@@ -279,19 +281,7 @@ pub(crate) fn typed_marker(text: &str) -> Option<Marker> {
     let first = t.chars().next()?;
     if matches!(
         first,
-        '•' | '◦'
-            | '▪'
-            | '‣'
-            | '●'
-            | '○'
-            | '■'
-            | '□'
-            | '➢'
-            | '►'
-            | '✓'
-            | '–'
-            | '—'
-            | '·'
+        '•' | '◦' | '▪' | '‣' | '●' | '○' | '■' | '□' | '➢' | '►' | '✓' | '–' | '·'
     ) || first == '-'
         || first == '*'
         || first == '+'
@@ -589,6 +579,8 @@ mod tests {
         assert!(typed_marker("A. Smith wrote").is_none());
         assert!(typed_marker("1999. That year").is_none());
         assert!(typed_marker("-5 degrees").is_none());
+        // An em dash starts an attribution or a line of dialogue, not a list.
+        assert!(typed_marker("\u{2014} Martin Buber").is_none());
         assert!(typed_marker("e.g. this").is_none());
         assert!(typed_marker("Hello world").is_none());
     }

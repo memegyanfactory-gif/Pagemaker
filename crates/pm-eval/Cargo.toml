@@ -15,6 +15,8 @@ pm-layout.workspace = true
 pm-pdf.workspace = true
 pm-import.workspace = true
 pm-pdfin.workspace = true
+pm-ai.workspace = true
+serde_json = "1"
 # Both already in the workspace (licence-audited in docs/licenses.md).
 zip = { version = "2", default-features = false, features = ["deflate"] }
 png = "0.18"

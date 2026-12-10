@@ -36,6 +36,8 @@ pub struct Findings {
     pub epigraphs: usize,
     /// Chapter titles on their own line after a bare chapter number.
     pub subtitles: usize,
+    /// Numbered section headings ("1 Introduction", "2.1 Data").
+    pub sections: usize,
 }
 
 impl Findings {
@@ -67,6 +69,13 @@ impl Findings {
             v.push(format!(
                 "{} notes to the editor kept out of print",
                 self.editorial.len()
+            ));
+        }
+        if self.sections > 0 {
+            v.push(format!(
+                "{} numbered section heading{}",
+                self.sections,
+                if self.sections == 1 { "" } else { "s" }
             ));
         }
         if self.subtitles > 0 {
@@ -106,7 +115,8 @@ impl Findings {
     }
 }
 
-const FRONT: [&str; 17] = [
+const FRONT: [&str; 18] = [
+    "abstract",
     "also by",
     "half title",
     "title page",
@@ -264,6 +274,30 @@ fn is_editorial(t: &str) -> bool {
         || u.contains("[[")
         || u.contains("{{")
         || u.trim() == "TK"
+}
+
+/// A numbered section heading ("1 Introduction", "2.3 Data sources"):
+/// its depth (1 for "2", 2 for "2.3"). Short, capitalised, no full stop.
+fn section_depth(t: &str) -> Option<usize> {
+    let t = t.trim();
+    let (num, rest) = t.split_once(char::is_whitespace)?;
+    let num = num.trim_end_matches('.');
+    let parts: Vec<&str> = num.split('.').collect();
+    let ok = !num.is_empty()
+        && parts.len() <= 4
+        && parts
+            .iter()
+            .all(|p| (1..=2).contains(&p.len()) && p.chars().all(|c| c.is_ascii_digit()));
+    let words = rest.split_whitespace().count();
+    (ok && (1..=8).contains(&words)
+        && t.chars().count() <= 60
+        && !t.ends_with(['.', ',', ';', ':'])
+        && rest
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(char::is_uppercase))
+    .then_some(parts.len())
 }
 
 /// A chapter's own title on the line after a bare "Chapter 7": short, no
@@ -444,6 +478,24 @@ pub fn detect_except(doc: &Document, keep: &[BlockId]) -> (Command, Findings) {
         }
     }
     let (recipe, recipes) = recipe_parts(&story.blocks);
+    // Numbered sections count when there are several and they start at 1, 2.
+    let numbered: Vec<(usize, String)> = story
+        .blocks
+        .iter()
+        .enumerate()
+        .filter(|(i, b)| {
+            matches!(b.role, Role::Paragraph | Role::Heading(_))
+                && !recipe.iter().any(|(j, _)| j == i)
+                && section_depth(&b.text()).is_some()
+        })
+        .map(|(i, b)| (i, b.text().trim().to_string()))
+        .collect();
+    let top = |n: &str| {
+        numbered
+            .iter()
+            .any(|(_, t)| t.split_whitespace().next().map(|x| x.trim_end_matches('.')) == Some(n))
+    };
+    let sections_ok = numbered.len() >= 3 && top("1") && top("2");
     f.recipes = recipes;
     let recipe_at = |i: usize| recipe.iter().find(|(j, _)| *j == i).map(|(_, k)| *k);
     let mut first_chapter: Option<usize> = None;
@@ -505,7 +557,18 @@ pub fn detect_except(doc: &Document, keep: &[BlockId]) -> (Command, Findings) {
                     f.chapters += 1;
                     first_chapter.get_or_insert(i);
                 }
-                None => {}
+                None => {
+                    if let Some(depth) = section_depth(&text)
+                        .filter(|_| sections_ok && numbered.iter().any(|(j, _)| *j == i))
+                    {
+                        let level = (chapter_level as usize + depth).min(6) as u8;
+                        set(&mut nb, &|x| x.role = Role::Heading(level));
+                        f.sections += 1;
+                        if depth == 1 {
+                            first_chapter.get_or_insert(i);
+                        }
+                    }
+                }
             }
             let k = key(&text);
             if text.chars().count() <= 40 {
@@ -755,6 +818,42 @@ mod tests {
         // One bare number alone is not a chapter.
         let (_, f) = detect(&doc(&["Count", "7", "Seven days passed."]));
         assert_eq!(f.chapters, 0);
+    }
+
+    #[test]
+    fn numbered_sections_become_headings() {
+        let d = doc(&[
+            "Measuring Coastal Change",
+            "Abstract",
+            "We measure how the coast moved over forty years.",
+            "1 Introduction",
+            "The coast moves.",
+            "2 Background",
+            "2.1 Earlier work",
+            "Others measured it before.",
+            "3. Method",
+            "We used 2 maps and 12 surveys.",
+            "References",
+            "Smith, J. (1999). Coasts.",
+        ]);
+        let (cmd, f) = detect(&d);
+        assert_eq!(f.sections, 4, "{f:?}");
+        assert_eq!(f.front_matter, vec!["Abstract"]);
+        assert_eq!(f.back_matter, vec!["References"]);
+        let mut d2 = d.clone();
+        cmd.apply(&mut d2).unwrap();
+        let b = &d2.stories[0].blocks;
+        assert_eq!(b[3].role, Role::Heading(2));
+        assert_eq!(b[6].role, Role::Heading(3));
+        assert_eq!(b[8].role, Role::Heading(2));
+        assert_eq!(
+            b[9].role,
+            Role::Paragraph,
+            "a sentence with numbers stays prose"
+        );
+        // Two numbered lines alone are not a structure.
+        let (_, f) = detect(&doc(&["1 Cup of tea", "2 Biscuits", "Done."]));
+        assert_eq!(f.sections, 0);
     }
 
     #[test]

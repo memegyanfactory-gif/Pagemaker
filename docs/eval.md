@@ -120,16 +120,26 @@ Each bug the harness found is a failing, ignored test in `crates/pm-eval/tests/k
 | pdf-28-a3-3col-report | 3 | 1.000 | 1.000 | 1.000 | 1.000 | 14/14 | 0 | 1.000 | 0/2855 |  |
 | pdf-29-letter-3col-academic | 4 | 1.000 | 1.000 | n/a | n/a | 12/12 | 0 | 1.000 | 0/2931 |  |
 
-## Manuscripts (MAN-60, MAN-61)
+## Manuscripts (MAN-60, MAN-61, MAN-62)
 
 `cargo test -p pm-eval --test manuscript -- --nocapture`
 
-24 generated plain-text manuscripts (seeded, deterministic): title, optional
-dedication/preface, optional parts, 3–6 chapters in four heading styles
-("Chapter One", "CHAPTER 1", "Chapter IV", "Chapter 3: Title"), scene breaks in
-five glyphs, notes to the editor, back matter, and planted spelling variants.
-Each is imported, run through rule detection, then typeset with one of the ten
-house styles at 5 × 8 in, 6 × 9 in, A5 and Letter.
+48 generated plain-text manuscripts (seeded, deterministic):
+
+- 24 novels: title, optional dedication/preface, optional parts, 3–6 chapters in
+  four heading styles ("Chapter One", "CHAPTER 1", "Chapter IV", "Chapter 3:
+  Title"), scene breaks in five glyphs, notes to the editor, back matter,
+  planted spelling variants;
+- 12 memoirs: an epigraph after the title (quote + "— attribution"), an
+  author's note, chapters as a bare number or "Chapter One" with the chapter's
+  title on the next line, dialogue paragraphs, acknowledgements;
+- 12 academic chapters: abstract, numbered sections and subsections ("2 Background",
+  "2.1 …"), notes to the editor, references.
+
+Inline kinds are planted as ground truth (foreign words, titles of works,
+specialist terms, emphasis in capitals). Each manuscript is imported, run
+through rule detection, then typeset with one of the ten house styles at
+5 × 8 in, 6 × 9 in, A5 and Letter.
 
 | Measure | Score |
 |---|---|
@@ -139,9 +149,28 @@ house styles at 5 × 8 in, 6 × 9 in, A5 and Letter.
 | Notes to the editor hidden | 1.000 |
 | Spelling variants found | 1.000 |
 | Front matter / back matter / title exact | 1.000 / 1.000 / 1.000 |
+| Dialogue paragraphs | 1.000 |
+| Chapter titles under a bare number | 1.000 |
+| Epigraphs | 1.000 |
+| Numbered sections | 1.000 |
 | Words changed by detection + typesetting | 0 (required) |
 | Layout problems (overset, off page, overlap, lost text) at 4 trims | 0 (required) |
 
-Floors in the test: 0.98 chapters, 0.95 for the rest. The AI pass (inline
-kinds, glosses) is measured only with scripted responses; a live run needs a
-key (MAN-62).
+Floors in the test: 0.98 chapters, 0.95 for the rest. Building this corpus
+found two real faults, both fixed: the text importer read an "— attribution"
+line as a bullet item (dropping the dash), and an epigraph right after the
+title was taken for dialogue.
+
+**Inline kinds (MAN-61).** `inline_f1` matches (character style, text) pairs
+one to one and gives precision, recall and F1. Offline, the scoring path runs
+the real reading pass against a scripted model that labels exactly the planted
+spans and invents one more: the invented span is rejected by the validator,
+F1 is 1.000 and no word changes. That checks the plumbing, not the model.
+
+**Live (MAN-62).** `ANTHROPIC_API_KEY=… cargo test -p pm-eval --test
+live_manuscript -- --ignored --nocapture` reads `PM_LIVE_SAMPLES` manuscripts
+(default 6; novels, memoirs and academic chapters in turn) with the real model
+and prints precision, recall, F1, glosses, rejected items, and cost and time per
+100 pages. It requires F1 ≥ 0.5 and no words changed. It has not been run yet:
+no key was available while it was written. Gloss precision needs a human-rated
+sample and is not automated.
